@@ -1,0 +1,116 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+.conda/
+conda/
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.code-workspace
+.idea/
+*.swp
+*.swo
+
+# Training logs and checkpoints
+logs/*
+!logs/analyze_results.md
+*.pt
+events.out.tfevents.*
+wandb/
+runs/
+tb_logs/
+
+# ROS
+build/
+devel/
+install/
+*.pyc
+*.pyo
+*.pyd
+.catkin_workspace
+
+# CUDA and compiled files
+*.i
+*.ii
+*.gpu
+*.ptx
+*.cubin
+*.fatbin
+*.o
+*.obj
+*.lo
+*.la
+*.dll
+*.dylib
+
+# Debug files
+*.log
+core.*
+debug_record/*
+!debug_record/record_1.md
+
+# Terrain assets (large files)
+terrain/png/*
+!terrain/png/.gitkeep
+terrain/meshes/*
+!terrain/meshes/.gitkeep
+
+# Genesis generated files
+*.genesis_cache/
+genesis.cfg
+genesis_runtime.yaml
+
+# OS specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Backup files
+*~
+*.bak
+*.tmp
+*.temp
+.*.swp
+.*.swo
+*#

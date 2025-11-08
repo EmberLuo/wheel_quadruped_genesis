@@ -1,0 +1,33 @@
+# Core Dependencies
+numpy>=1.26.4
+torch>=2.8.0
+torchvision>=0.20.1
+torchaudio>=2.5.1
+tensorboard>=2.19.0
+
+# Simulation & Robotics
+mujoco>=3.3.2
+gymnasium>=0.29.1
+rsl-rl>=1.0.2
+rsl-rl-lib>=2.3.2
+
+# Visualization & Data Processing
+matplotlib>=3.10.3
+opencv-python>=4.11.0
+plotly>=5.24.1
+pillow>=11.1.0
+tqdm>=4.67.1
+
+# ROS Dependencies (Optional)
+catkin-pkg>=1.1.0
+
+# Utilities
+pyyaml>=6.0.2
+psutil>=7.0.0
+rich>=14.0.0
+
+# Export & Conversion
+onnx>=1.18.0
+
+# Development Tools
+black>=25.1.0

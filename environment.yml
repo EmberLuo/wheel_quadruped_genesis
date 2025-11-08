@@ -1,0 +1,16 @@
+name: genesis
+channels:
+  - pytorch
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+    # After creating the env you should run:
+    # pip install -e rsl_rl
+    # pip install -r requirements.txt
+    - numpy
+    - gym
+    - matplotlib
+    - onnx

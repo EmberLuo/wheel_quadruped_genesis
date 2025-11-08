@@ -1,0 +1,19 @@
+{
+    "python.defaultInterpreterPath": "/home/ember/miniconda3/envs/genesis/bin/python",
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/rsl_rl",
+        "${workspaceFolder}/rsl_rl/rsl_rl",
+        "${workspaceFolder}",
+        "/home/ember/GitHub/Genesis"
+    ],
+    "python-envs.pythonProjects": [
+        {
+            "path": "",
+            "envManager": "ms-python.python:conda",
+            "packageManager": "ms-python.python:conda"
+        }
+    ],
+    "cmake.sourceDirectory": "/home/ember/GitHub/wheel_quadruped_genesis/assets/go2w_description",
+    "Codegeex.RepoIndex": true
+  
+}

@@ -1,0 +1,243 @@
+train:
+  seed: 1
+  policy:
+    activation: elu
+    actor_hidden_dims: [512, 256, 128]
+    critic_hidden_dims: [512, 256, 128]
+    init_noise_std: 0.5
+  algorithm:
+    clip_param: 0.2
+    desired_kl: 0.01
+    entropy_coef: 0.01
+    gamma: 0.99
+    lam: 0.95
+    learning_rate: 0.0001
+    max_grad_norm: 1.0
+    num_learning_epochs: 5
+    num_mini_batches: 4
+    schedule: adaptive
+    use_clipped_value_loss: true
+    value_loss_coef: 0.5
+  runner:
+    runner_class_name: OnPolicyRunner
+    algorithm_class_name: PPO
+    policy_class_name: ActorCritic
+    num_steps_per_env: 48
+    log_interval: 1
+    save_interval: 100
+    record_interval: -1
+    experiment_name: wheel-quadruped-walking
+    run_name: ""
+    load_run: -1
+    resume: false
+    resume_path: null
+    checkpoint: -1
+    max_iterations: 10000
+environment:
+  num_actions: 16
+  urdf: assets/go2w_description/urdf/go2w_description.urdf
+  default_joint_angles:
+    FL_hip_joint: 0.0
+    FR_hip_joint: 0.0
+    RL_hip_joint: 0.0
+    RR_hip_joint: 0.0
+    FL_thigh_joint: 0.7
+    FR_thigh_joint: 0.7
+    RL_thigh_joint: 0.7
+    RR_thigh_joint: 0.7
+    FL_calf_joint: -1.4
+    FR_calf_joint: -1.4
+    RL_calf_joint: -1.4
+    RR_calf_joint: -1.4
+    FL_foot_joint: 0.0
+    FR_foot_joint: 0.0
+    RL_foot_joint: 0.0
+    RR_foot_joint: 0.0
+  joint_init_angles:
+    FL_hip_joint: 0.0
+    FR_hip_joint: 0.0
+    RL_hip_joint: 0.0
+    RR_hip_joint: 0.0
+    FL_thigh_joint: 0.7
+    FR_thigh_joint: 0.7
+    RL_thigh_joint: 0.7
+    RR_thigh_joint: 0.7
+    FL_calf_joint: -1.4
+    FR_calf_joint: -1.4
+    RL_calf_joint: -1.4
+    RR_calf_joint: -1.4
+    FL_foot_joint: 0.0
+    FR_foot_joint: 0.0
+    RL_foot_joint: 0.0
+    RR_foot_joint: 0.0
+  joint_names:
+    - FL_hip_joint
+    - FL_thigh_joint
+    - FL_calf_joint
+    - FL_foot_joint
+    - FR_hip_joint
+    - FR_thigh_joint
+    - FR_calf_joint
+    - FR_foot_joint
+    - RL_hip_joint
+    - RL_thigh_joint
+    - RL_calf_joint
+    - RL_foot_joint
+    - RR_hip_joint
+    - RR_thigh_joint
+    - RR_calf_joint
+    - RR_foot_joint
+  joint_type:
+    FL_hip_joint: joint
+    FL_thigh_joint: joint
+    FL_calf_joint: joint
+    FL_foot_joint: wheel
+    FR_hip_joint: joint
+    FR_thigh_joint: joint
+    FR_calf_joint: joint
+    FR_foot_joint: wheel
+    RL_hip_joint: joint
+    RL_thigh_joint: joint
+    RL_calf_joint: joint
+    RL_foot_joint: wheel
+    RR_hip_joint: joint
+    RR_thigh_joint: joint
+    RR_calf_joint: joint
+    RR_foot_joint: wheel
+  dof_limit:
+    FL_hip_joint: [-1.0472, 1.0472]
+    FL_thigh_joint: [-1.5708, 3.4907]
+    FL_calf_joint: [-2.7227, -0.83776]
+    FR_hip_joint: [-1.0472, 1.0472]
+    FR_thigh_joint: [-1.5708, 3.4907]
+    FR_calf_joint: [-2.7227, -0.83776]
+    RL_hip_joint: [-1.0472, 1.0472]
+    RL_thigh_joint: [-0.5236, 4.5379]
+    RL_calf_joint: [-2.7227, -0.83776]
+    RR_hip_joint: [-1.0472, 1.0472]
+    RR_thigh_joint: [-0.5236, 4.5379]
+    RR_calf_joint: [-2.7227, -0.83776]
+  safe_force:
+    FL_hip_joint: 23.7
+    FL_thigh_joint: 23.7
+    FL_calf_joint: 35.55
+    FL_foot_joint: 23.7
+    FR_hip_joint: 23.7
+    FR_thigh_joint: 23.7
+    FR_calf_joint: 35.55
+    FR_foot_joint: 23.7
+    RL_hip_joint: 23.7
+    RL_thigh_joint: 23.7
+    RL_calf_joint: 35.55
+    RL_foot_joint: 23.7
+    RR_hip_joint: 23.7
+    RR_thigh_joint: 23.7
+    RR_calf_joint: 35.55
+    RR_foot_joint: 23.7
+  joint_kp: 30.0
+  joint_kv: 0.8
+  wheel_kv: 1.0
+  damping: 0.01
+  armature: 0.002
+  termination_if_roll_greater_than: 60
+  termination_if_pitch_greater_than: 35
+  termination_if_base_contact_plane_than: true
+  connect_plane_links:
+    - base
+    - FL_calf
+    - FL_thigh
+    - FR_calf
+    - FR_thigh
+    - RL_calf
+    - RL_thigh
+    - RR_calf
+    - RR_thigh
+  foot_link:
+    - FL_foot
+    - FR_foot
+    - RL_foot
+    - RR_foot
+  base_init_pos:
+    urdf: [0.0, 0.0, 0.45]
+    mjcf: [0.0, 0.0, 0.45]
+  base_init_quat: [1.0, 0.0, 0.0, 0.0]
+  episode_length_s: 20.0
+  resampling_time_s: 3.0
+  joint_action_scale: 0.5
+  wheel_action_scale: 10.0
+  simulate_action_latency: true
+  clip_actions: 100.0
+  convexify: true
+  decimate_aggressiveness: 4
+observations:
+  num_obs: 507
+  num_slice_obs: 50
+  history_length: 9
+  obs_scales:
+    lin_vel: 2.0
+    ang_vel: 0.25
+    dof_pos: 1.0
+    dof_vel: 0.05
+  noise:
+    use: true
+    ang_vel: [0.01, 0.01]
+    dof_pos: [0.01, 0.01]
+    dof_vel: [0.01, 0.01]
+    gravity: [0.01, 0.01]
+reward:
+  tracking_linx_sigma: 0.2
+  tracking_liny_sigma: 0.1
+  tracking_ang_sigma: 0.6
+  gait_freq: 1.5
+  gait_lift_amp: 0.05
+  gait_height_sigma: 0.25
+  gait_contact_sigma: 0.5
+  gait_same_sigma: 0.15
+  gait_anti_sigma: 0.15
+  obstacle_thr: 0.04
+  obstacle_kappa: 0.02
+  mix_weights:
+    task: 1.0
+    style: 0.6
+    safety: 0.8
+    energy: 0.3
+  weights: {}
+commands:
+  num_commands: 7
+  base_range: 0.8
+  lin_vel_x_range: [-0.6, 0.6]
+  lin_vel_y_range: [-0.6, 0.6]
+  ang_vel_range: [-6.28, 6.28]
+  leg_length_range: [0.0, 1.0]
+curriculum:
+  curriculum_lin_vel_step: 0.01
+  curriculum_ang_vel_step: 0.0001
+  curriculum_lin_vel_min_range: 0.2
+  curriculum_ang_vel_min_range: 0.05
+  lin_vel_err_range: [0.2, 0.4]
+  ang_vel_err_range: [0.2, 0.4]
+  damping_descent: true
+  dof_damping_descent: [0.2, 0.005, 0.0005, 0.5]
+domain_randomization:
+  friction_ratio_range: [0.2, 1.6]
+  random_base_mass_shift_range: [-1.5, 1.5]
+  random_other_mass_shift_range: [-0.1, 0.1]
+  random_base_com_shift: 0.05
+  random_other_com_shift: 0.01
+  random_KP: [0.8, 1.2]
+  random_KV: [0.8, 1.2]
+  random_default_joint_angles: [-0.03, 0.03]
+  damping_range: [0.8, 1.2]
+  dof_stiffness_range: [0.0, 0.0]
+  dof_armature_range: [0.0, 0.008]
+terrain:
+  terrain: true
+  train: agent_train_gym
+  eval: agent_eval_gym
+  num_respawn_points: 3
+  respawn_points:
+    - [-5.0, -5.0, 0.0]
+    - [5.0, 5.0, 0.0]
+    - [15.0, 5.0, 0.08]
+  horizontal_scale: 0.1
+  vertical_scale: 0.001
