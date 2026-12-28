@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from ..core.utils import gs_rand_float
+
 
 
 class CommandManager:
@@ -35,25 +35,22 @@ class CommandManager:
             self.env.command_ranges[:, leg_idx, 0] = leg_length[0]
             self.env.command_ranges[:, leg_idx, 1] = leg_length[1]
 
-        self.env.lin_vel_error = torch.zeros((self.env.num_envs, 1), device=self.env.device, dtype=torch.float32)
-        self.env.ang_vel_error = torch.zeros((self.env.num_envs, 1), device=self.env.device, dtype=torch.float32)
-        self.env.height_error = torch.zeros((self.env.num_envs, 1), device=self.env.device, dtype=torch.float32)
-        self.env.curriculum_lin_vel_scale = torch.zeros(
-            (self.env.num_envs, 1), device=self.env.device, dtype=torch.float32
-        )
-        self.env.curriculum_ang_vel_scale = torch.zeros(
-            (self.env.num_envs, 1), device=self.env.device, dtype=torch.float32
-        )
+        self.env.scales = torch.full((self.env.num_envs, 2), base_range, device=self.env.device)
 
-    def resample_commands(self, envs_idx) -> None:
-        for idx in envs_idx:
-            for command_idx in range(self.env.num_commands):
-                low = self.env.command_ranges[idx, command_idx, 0]
-                high = self.env.command_ranges[idx, command_idx, 1]
-                self.env.commands[idx, command_idx] = gs_rand_float(low, high, (), self.env.device)
+    def resample_commands(self, envs_idx):
+        e = self.env
+        bounds = e.command_ranges[envs_idx]
+        low, high = bounds.unbind(-1)
+        commands = torch.lerp(low, high, torch.rand_like(low))
+        # Include stops, pure turns and straight lines alongside combined commands.
+        kind = torch.rand(len(envs_idx), device=e.device)
+        commands[:, 0] *= kind >= 0.20
+        commands[:, 1] *= kind >= 0.50
+        commands[:, 2] *= ((kind >= 0.1) & (kind < 0.2)) | (kind >= 0.50)
+        e.commands[envs_idx] = commands
 
     def set_commands(self, envs_idx, commands) -> None:
-        self.env.commands[envs_idx] = torch.tensor(commands, device=self.env.device, dtype=torch.float32)
+        self.env.commands[envs_idx] = torch.as_tensor(commands, device=self.env.device, dtype=torch.float32)
 
 
 __all__ = ["CommandManager"]

@@ -4,11 +4,11 @@ train:
     activation: elu
     actor_hidden_dims: [512, 256, 128]
     critic_hidden_dims: [512, 256, 128]
-    init_noise_std: 0.5
+    init_noise_std: 0.35
   algorithm:
     clip_param: 0.2
     desired_kl: 0.01
-    entropy_coef: 0.01
+    entropy_coef: 0.002
     gamma: 0.99
     lam: 0.95
     learning_rate: 0.0001
@@ -24,7 +24,7 @@ train:
     policy_class_name: ActorCritic
     num_steps_per_env: 48
     log_interval: 1
-    save_interval: 100
+    save_interval: 50
     record_interval: -1
     experiment_name: wheel-quadruped-walking
     run_name: ""
@@ -134,9 +134,11 @@ environment:
     RR_thigh_joint: 23.7
     RR_calf_joint: 35.55
     RR_foot_joint: 23.7
-  joint_kp: 30.0
-  joint_kv: 0.8
-  wheel_kv: 1.0
+  control_dt: 0.01
+  substeps: 4
+  joint_kp: 60.0
+  joint_kv: 1.6
+  wheel_kv: 0.65
   damping: 0.01
   armature: 0.002
   termination_if_roll_greater_than: 60
@@ -163,16 +165,18 @@ environment:
   base_init_quat: [1.0, 0.0, 0.0, 0.0]
   episode_length_s: 20.0
   resampling_time_s: 3.0
-  joint_action_scale: 0.5
+  hip_action_scale: 0.1
+  joint_action_scale: 0.2
   wheel_action_scale: 10.0
   simulate_action_latency: true
-  clip_actions: 100.0
+  clip_actions: 3.0
   convexify: true
   decimate_aggressiveness: 4
 observations:
   num_obs: 507
   num_slice_obs: 50
   history_length: 9
+  command_scale: [5.0, 2.0, 3.0, 0.5, 0.5, 0.5, 0.5]
   obs_scales:
     lin_vel: 2.0
     ang_vel: 0.25
@@ -185,9 +189,9 @@ observations:
     dof_vel: [0.01, 0.01]
     gravity: [0.01, 0.01]
 reward:
-  tracking_linx_sigma: 0.2
+  tracking_linx_sigma: 0.25
   tracking_liny_sigma: 0.1
-  tracking_ang_sigma: 0.6
+  tracking_ang_sigma: 0.4
   gait_freq: 1.5
   gait_lift_amp: 0.05
   gait_height_sigma: 0.25
@@ -196,42 +200,57 @@ reward:
   gait_anti_sigma: 0.15
   obstacle_thr: 0.04
   obstacle_kappa: 0.02
-  mix_weights:
-    task: 1.0
-    style: 0.6
-    safety: 0.8
-    energy: 0.3
-  weights: {}
+  # Positive terms within each group sum to at most one (avoid saturated gradients).
+  reward_scale: 0.08
+  failure_cost: 1.0
+  effective_half_track: 0.42
+  explicit_weights: true
+  mix_weights: {task: 1.0, style: 0.18, safety: 0.12, energy: 0.04}
+  weights:
+    tracking_lin_x_vel: 0.36
+    tracking_lin_y_vel: 0.04
+    tracking_ang_vel: 0.26
+    rolling: 0.30
+    leg_posture: 0.6
+    upright: 0.0
+    tracking_leg_length: 0.04
+    smooth: 0.20
+    projected_gravity: 0.5
+    ang_vel_xy: 0.2
+    lin_vel_z: 0.3
+    joint_action_rate: 0.25
+    wheel_action_rate: 0.12
 commands:
   num_commands: 7
   base_range: 0.8
   lin_vel_x_range: [-0.6, 0.6]
-  lin_vel_y_range: [-0.6, 0.6]
-  ang_vel_range: [-6.28, 6.28]
-  leg_length_range: [0.0, 1.0]
+  lin_vel_y_range: [-0.1, 0.1]
+  ang_vel_range: [-1.0, 1.0]
+  leg_length_range: [0.65, 0.75]
 curriculum:
-  curriculum_lin_vel_step: 0.01
-  curriculum_ang_vel_step: 0.0001
+  curriculum_lin_vel_step: 0.05
+  curriculum_ang_vel_step: 0.05
   curriculum_lin_vel_min_range: 0.2
-  curriculum_ang_vel_min_range: 0.05
+  curriculum_ang_vel_min_range: 0.6
   lin_vel_err_range: [0.2, 0.4]
   ang_vel_err_range: [0.2, 0.4]
-  damping_descent: true
+  damping_descent: false
   dof_damping_descent: [0.2, 0.005, 0.0005, 0.5]
 domain_randomization:
-  friction_ratio_range: [0.2, 1.6]
+  friction_ratio_range: [0.7, 1.3]
   random_base_mass_shift_range: [-1.5, 1.5]
-  random_other_mass_shift_range: [-0.1, 0.1]
-  random_base_com_shift: 0.05
+  random_other_mass_shift_range: [-0.04, 0.04]
+  random_base_com_shift: 0.025
   random_other_com_shift: 0.01
   random_KP: [0.8, 1.2]
   random_KV: [0.8, 1.2]
   random_default_joint_angles: [-0.03, 0.03]
   damping_range: [0.8, 1.2]
   dof_stiffness_range: [0.0, 0.0]
-  dof_armature_range: [0.0, 0.008]
+  dof_armature_range: [0.0017, 0.0025]
 terrain:
   terrain: true
+  fraction: 0.25
   train: agent_train_gym
   eval: agent_eval_gym
   num_respawn_points: 3

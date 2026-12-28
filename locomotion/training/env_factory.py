@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from wheel_legged_env import WheelLeggedEnv
+from ..wheel_legged_env import WheelLeggedEnv
 
 from .configuration import ConfigBundle
 

@@ -1,19 +1,13 @@
 """Entry point for training the wheel-legged quadruped policy."""
+from pathlib import Path
+import sys
 
-from __future__ import annotations
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "rsl_rl"))
 
-import genesis as gs
-
-from training import parse_args, run_training
-
-
-def main() -> None:
-    args = parse_args()
-
-    gs.init(logging_level="warning", backend=gs.gpu)
-
-    run_training(args)
+from locomotion.training import parse_args, run_training
 
 
 if __name__ == "__main__":
-    main()
+    run_training(parse_args())

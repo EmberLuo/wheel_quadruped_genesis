@@ -33,7 +33,7 @@ class TerminationManager:
 
     @termination_registry.register("timeout", cause="timeout")
     def cond_timeout(self):
-        return self.env.episode_length_buf > self.env.max_episode_length
+        return self.env.episode_length_buf >= self.env.max_episode_length
 
     @termination_registry.register("pitch_limit", cause="failure", apply_grace=True)
     def cond_pitch_limit(self):
@@ -50,17 +50,8 @@ class TerminationManager:
         if not self.env.env_cfg.get("termination_if_base_contact_plane_than", False):
             return self._zeros()
 
-        mask = self._zeros()
-        base_links = getattr(self.env, "base_contact_links", None)
-        if base_links is not None:
-            for idx in base_links:
-                mask |= torch.abs(self.env.connect_force[:, idx, :]).sum(dim=1) > 0
-        else:
-            foot_and_wheel_links = getattr(self.env, "foot_and_wheel_links", [])
-            body_links = [i for i in self.env.reset_links if i not in foot_and_wheel_links]
-            for idx in body_links:
-                mask |= torch.abs(self.env.connect_force[:, idx, :]).sum(dim=1) > 0
-        return mask
+        forces = self.env.connect_force[:, self.env.reset_links]
+        return (forces.square().sum(-1) > 1.0).any(-1)
 
     def check_termination(self):
         timeout = self._zeros()
@@ -84,7 +75,7 @@ class TerminationManager:
 
         combined = timeout | failure
         self.env.reset_buf[:] = combined.to(dtype=self.env.reset_buf.dtype)
-        self.timeout_mask = timeout
+        self.timeout_mask = timeout & ~failure
         self.failure_mask = failure
         self.condition_masks = details
 

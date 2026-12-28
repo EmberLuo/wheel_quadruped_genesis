@@ -1,0 +1,50 @@
+"""One free-base model for the two engines, compiled from the Go2W URDF."""
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import mujoco
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def robot_xml(cfg, *, ground=False):
+    """Preserve URDF axes, joint limits, inertia and rigid attachments.
+
+    The DAE wheel bounds in metres are x,z = +/-0.085964 and
+    |y| = 0.02218..0.074. A cylinder avoids a faceted rolling surface
+    (and MuJoCo cannot load DAE as a collision mesh).
+    """
+    urdf = ET.parse(ROOT / cfg["urdf"]).getroot()
+    for link in urdf.findall("link"):
+        for visual in link.findall("visual"):
+            link.remove(visual)
+        if link.get("name") in cfg["foot_link"]:
+            y = 0.0481 if link.get("name")[1] == "L" else -0.0481
+            collision = link.find("collision")
+            collision.find("origin").attrib.update(xyz=f"0 {y} 0", rpy="1.57079632679 0 0")
+            geometry = collision.find("geometry")
+            geometry.clear()
+            ET.SubElement(geometry, "cylinder", radius="0.086", length="0.052")
+    urdf.find("joint[@name='floating_base']").set("type", "floating")
+    ET.SubElement(ET.SubElement(urdf, "mujoco"), "compiler", fusestatic="true", inertiafromgeom="false")
+    spec = mujoco.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
+    root = ET.fromstring(spec.to_xml())
+    world = root.find("worldbody")
+    base = world.find("body[@name='trunk']")
+    base.set("name", "base")
+    base.set("pos", " ".join(map(str, cfg["base_init_pos"]["urdf"])))
+    for joint in world.iter("joint"):
+        if joint.get("type") != "free":
+            joint.set("armature", str(cfg["armature"]))
+            joint.set("damping", str(cfg["damping"]))
+    for body in world.iter("body"):
+        for geom in body.findall("geom"):
+            geom.set("friction", "0.8 0.005 0.0001")
+            if body.get("name") in cfg["foot_link"]:
+                geom.set("rgba", "0.12 0.14 0.18 1")
+    if ground:
+        ET.SubElement(world, "geom", name="ground", type="plane", size="0 0 0.1",
+                      friction="0.8 0.005 0.0001", contype="2", conaffinity="1")
+        for geom in base.iter("geom"):
+            geom.attrib.update(contype="1", conaffinity="2")
+    return ET.tostring(root, encoding="unicode")

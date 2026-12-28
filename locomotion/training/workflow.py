@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Tuple
+import genesis as gs
 
 from rsl_rl.runners import OnPolicyRunner
 
@@ -25,11 +26,14 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
         max_iterations=args.max_iterations,
     )
 
-    log_dir = setup_logging(
-        args.exp_name,
-        args.log_dir,
-        clean=not getattr(args, "keep_existing_logs", False),
-    )
+    iterations = bundle.train["runner"]["max_iterations"]
+    if args.num_envs < 1 or iterations < 1:
+        raise ValueError("num_envs and max_iterations must be positive")
+    if not gs._initialized:
+        gs.init(logging_level="warning", backend=gs.cpu if args.device == "cpu" else gs.gpu,
+                seed=bundle.train["seed"])
+    log_dir = setup_logging(args.exp_name, args.log_dir)
+    print("Run directory:", log_dir, flush=True)
 
     env_factory = EnvFactory(bundle)
     env = env_factory.create_env(
@@ -40,19 +44,15 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
         num_view=args.num_view,
     )
 
-    runner = OnPolicyRunner(env, bundle.train, log_dir, device=args.device)
-
-    dump_config_bundle(log_dir, bundle)
-
-    close_env = getattr(env, "close", None)
     try:
-        runner.learn(
-            num_learning_iterations=args.max_iterations,
-            init_at_random_ep_len=True,
-        )
+        runner = OnPolicyRunner(env, bundle.train, log_dir, device=args.device)
+        if getattr(args, "resume", None) is not None:
+            runner.load(args.resume)
+            bundle.train["runner"]["resume_path"] = str(args.resume.resolve())
+        dump_config_bundle(log_dir, bundle)
+        runner.learn(num_learning_iterations=iterations, init_at_random_ep_len=True)
     finally:
-        if callable(close_env):
-            close_env()
+        env.close()
 
     return runner, bundle, log_dir
 

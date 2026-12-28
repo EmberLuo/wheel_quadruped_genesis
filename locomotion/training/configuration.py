@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
 
 import yaml
 
-from config import load_config as load_yaml_config
+from ..config import load_config as load_yaml_config
 
 
 @dataclass
@@ -69,7 +69,8 @@ class ConfigBundle:
         }
         missing = expected_keys - payload.keys()
         if missing:
-            raise KeyError(f"Missing configuration sections: {sorted(missing)}")
+            raise KeyError(
+                f"Missing configuration sections: {sorted(missing)}")
         return cls(
             train=deepcopy(payload["train"]),
             environment=deepcopy(payload["environment"]),
@@ -176,7 +177,8 @@ def load_serialized_bundle(cfg_path: str | Path) -> ConfigBundle:
 
     path = Path(cfg_path)
     if not path.exists():
-        raise FileNotFoundError(f"Configuration snapshot not found: {cfg_path}")
+        raise FileNotFoundError(
+            f"Configuration snapshot not found: {cfg_path}")
     with path.open("rb") as handle:
         payload = pickle.load(handle)
     if isinstance(payload, ConfigBundle):

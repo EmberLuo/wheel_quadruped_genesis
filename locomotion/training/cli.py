@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Iterable, Optional
 
 
@@ -21,20 +22,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "-B",
         "--num_envs",
         type=int,
-        default=10,
+        default=1024,
         help="Number of vectorised environments to run in parallel.",
     )
     parser.add_argument(
         "--max_iterations",
         type=int,
-        default=10000,
+        default=None,
         help="Maximum number of learner iterations.",
     )
     parser.add_argument(
         "-c",
         "--config",
         type=str,
-        default="locomotion/config/wheel_legged.yaml",
+        default=str(Path(__file__).resolve().parents[1] / "config/wheel_legged.yaml"),
         help="Path to the YAML configuration file.",
     )
     parser.add_argument(
@@ -68,7 +69,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Disable the interactive viewer.",
     )
-    parser.set_defaults(show_viewer=True)
+    parser.set_defaults(show_viewer=False)
+    parser.add_argument("--resume", type=Path, help="PPO checkpoint to continue for max_iterations additional updates.")
     parser.add_argument(
         "--config-override",
         dest="config_overrides",
@@ -84,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keep-existing-logs",
         action="store_true",
-        help="Do not delete existing experiment logs before training starts.",
+        help="Compatibility option. Non-empty runs are always preserved.",
     )
     return parser
 

@@ -29,6 +29,7 @@
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 import time
+import math
 import os
 from collections import deque
 import statistics
@@ -38,13 +39,13 @@ import torch
 
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, ActorCriticRecurrent
-from rsl_rl.env import VecEnv
+
 
 
 class OnPolicyRunner:
 
     def __init__(self,
-                 env: VecEnv,
+                 env,
                  train_cfg,
                  log_dir=None,
                  device='cpu'):
@@ -58,13 +59,13 @@ class OnPolicyRunner:
             num_critic_obs = self.env.num_privileged_obs 
         else:
             num_critic_obs = self.env.num_obs
-        actor_critic_class = eval(self.cfg["policy_class_name"]) # ActorCritic
+        actor_critic_class = {"ActorCritic": ActorCritic, "ActorCriticRecurrent": ActorCriticRecurrent}[self.cfg["policy_class_name"]]
         actor_critic: ActorCritic = actor_critic_class( self.env.num_obs,
                                                         num_critic_obs,
                                                         self.env.num_actions,
                                                         **self.policy_cfg,
                                                         ).to(self.device)
-        alg_class = eval(self.cfg["algorithm_class_name"]) # PPO
+        alg_class = {"PPO": PPO}[self.cfg["algorithm_class_name"]]
         self.alg: PPO = alg_class(actor_critic, device=self.device, **self.alg_cfg)
         self.num_steps_per_env = self.cfg["num_steps_per_env"]
         self.save_interval = self.cfg["save_interval"]
@@ -79,7 +80,7 @@ class OnPolicyRunner:
         self.tot_time = 0
         self.current_learning_iteration = 0
 
-        _, _ = self.env.reset()
+
     
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         # initialize writer
@@ -134,16 +135,21 @@ class OnPolicyRunner:
                 self.alg.compute_returns(critic_obs)
             
             mean_value_loss, mean_surrogate_loss = self.alg.update()
+            if not (math.isfinite(mean_value_loss) and math.isfinite(mean_surrogate_loss)):
+                raise FloatingPointError("Non-finite PPO loss")
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
                 self.log(locals())
-            if it % self.save_interval == 0:
-                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+            self.current_learning_iteration = it + 1
+            if self.log_dir is not None and self.current_learning_iteration % self.save_interval == 0:
+                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
             ep_infos.clear()
         
-        self.current_learning_iteration += num_learning_iterations
-        self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
+        self.current_learning_iteration = tot_iter
+        if self.log_dir is not None:
+            self.save(os.path.join(self.log_dir, f'model_{self.current_learning_iteration}.pt'))
+            self.writer.flush()
 
     def log(self, locs, width=80, pad=35):
         self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
@@ -153,15 +159,7 @@ class OnPolicyRunner:
         ep_string = f''
         if locs['ep_infos']:
             for key in locs['ep_infos'][0]:
-                infotensor = torch.tensor([], device=self.device)
-                for ep_info in locs['ep_infos']:
-                    # handle scalar and zero dimensional tensor infos
-                    if not isinstance(ep_info[key], torch.Tensor):
-                        ep_info[key] = torch.Tensor([ep_info[key]])
-                    if len(ep_info[key].shape) == 0:
-                        ep_info[key] = ep_info[key].unsqueeze(0)
-                    infotensor = torch.cat((infotensor, ep_info[key].to(self.device)))
-                value = torch.mean(infotensor)
+                value = torch.stack([info[key] for info in locs["ep_infos"]]).float().mean()
                 self.writer.add_scalar('Episode/' + key, value, locs['it'])
                 ep_string += f"""{f'Mean episode {key}:':>{pad}} {value:.4f}\n"""
         mean_std = self.alg.actor_critic.std.mean()
@@ -181,8 +179,6 @@ class OnPolicyRunner:
         self.writer.add_scalar('Curriculum/survive_ratio_ma', self.env.survive_ratio_ma, locs['it'])
         self.writer.add_scalar('Curriculum/mean_lin_vel_error', self.env.mean_lin_vel_error, locs['it'])
         self.writer.add_scalar('Curriculum/mean_ang_vel_error', self.env.mean_ang_vel_error, locs['it'])
-        self.writer.add_scalar('Curriculum/linx_range_up_threshold', self.env.linx_range_up_threshold, locs['it'])
-        self.writer.add_scalar('Curriculum/angv_range_up_threshold', self.env.angv_range_up_threshold, locs['it'])
         
         if len(locs['rewbuffer']) > 0:
             self.writer.add_scalar('Train/mean_reward', statistics.mean(locs['rewbuffer']), locs['it'])
@@ -190,7 +186,7 @@ class OnPolicyRunner:
             self.writer.add_scalar('Train/mean_reward/time', statistics.mean(locs['rewbuffer']), self.tot_time)
             self.writer.add_scalar('Train/mean_episode_length/time', statistics.mean(locs['lenbuffer']), self.tot_time)
 
-        str = f" \033[1m Learning iteration {locs['it']}/{self.current_learning_iteration + locs['num_learning_iterations']} \033[0m "
+        str = f" \033[1m Learning iteration {locs['it']}/{locs['tot_iter']} \033[0m "
 
         if len(locs['rewbuffer']) > 0:
             log_string = (f"""{'#' * width}\n"""
@@ -228,23 +224,29 @@ class OnPolicyRunner:
                        f"""{'Total timesteps:':>{pad}} {self.tot_timesteps}\n"""
                        f"""{'Iteration time:':>{pad}} {iteration_time:.2f}s\n"""
                        f"""{'Total time:':>{pad}} {self.tot_time:.2f}s\n"""
-                       f"""{'ETA:':>{pad}} {self.tot_time / (locs['it'] + 1) * (
-                               locs['num_learning_iterations'] - locs['it']):.1f}s\n""")
+                       f"""{'ETA:':>{pad}} {self.tot_time / (locs['it'] + 1 - locs['tot_iter'] + locs['num_learning_iterations']) * (
+                               locs['tot_iter'] - locs['it'] - 1):.1f}s\n""")
         print(log_string)
+        print(f"metrics it={locs['it']+1} vx_mae={self.env.mean_lin_vel_error.item():.4f} "
+              f"yaw_mae={self.env.mean_ang_vel_error.item():.4f} "
+              f"fail_ema={1-self.env.survive_ratio_ma.item():.4f}")
 
     def save(self, path, infos=None):
+        tmp = path + ".tmp"
         torch.save({
             'model_state_dict': self.alg.actor_critic.state_dict(),
             'optimizer_state_dict': self.alg.optimizer.state_dict(),
             'iter': self.current_learning_iteration,
             'infos': infos,
-            }, path)
+            }, tmp)
+        os.replace(tmp, path)
 
     def load(self, path, load_optimizer=True):
-        loaded_dict = torch.load(path)
+        loaded_dict = torch.load(path, map_location=self.device, weights_only=True)
         self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'])
         if load_optimizer:
             self.alg.optimizer.load_state_dict(loaded_dict['optimizer_state_dict'])
+            self.alg.learning_rate = self.alg.optimizer.param_groups[0]['lr']
         self.current_learning_iteration = loaded_dict['iter']
         return loaded_dict['infos']
 

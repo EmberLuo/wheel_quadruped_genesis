@@ -20,6 +20,8 @@ from ..registries import reward_registry
 # 统一注册：key -> (layer, fn_name, default_weight)
 REWARD_ENTRIES = [
     # -------------------- Task（跟踪、可行性） --------------------
+    ("rolling",                  "task",   0., "_reward_rolling"),
+    ("leg_posture",              "style",  0., "_reward_leg_posture"),
     ("tracking_lin_x_vel",       "task",   0.25, "_reward_tracking_lin_x_vel"),
     ("tracking_lin_y_vel",       "task",   0.25, "_reward_tracking_lin_y_vel"),
     ("tracking_ang_vel",         "task",   0.15, "_reward_tracking_ang_vel"),
@@ -59,6 +61,10 @@ REWARD_ENTRIES = [
 class RewardFunctions:
     def __init__(self, env):
         self.env = env
+        self.sides = torch.tensor([1. if env.env_cfg["joint_names"][i][1] == "L" else -1.
+                                   for i in env.io.wheels], device=env.device)
+        self.thigh_idx = [env.env_cfg["joint_names"].index(leg + "_thigh_joint")
+                          for leg in ("FL", "FR", "RL", "RR")]
 
     # -------------------- 通用工具 --------------------
     @staticmethod
@@ -72,12 +78,24 @@ class RewardFunctions:
 
     def _transform_velocity_to_yaw_frame(self, velocity):
         """将速度转换到yaw对齐坐标系"""
-        yaw_quat_inv = torch.zeros_like(self.env.base_quat)
-        yaw_quat_inv[:, 0] = self.env.base_quat[:, 0]   # w
-        yaw_quat_inv[:, 1] = -self.env.base_quat[:, 1]  # x
-        yaw_quat_inv[:, 2] = -self.env.base_quat[:, 2]  # y
-        yaw_quat_inv[:, 3] = self.env.base_quat[:, 3]   # z
-        return transform_by_quat(velocity, yaw_quat_inv)
+        # Rotate by -yaw only. Quaternions use wxyz, including on sloped ground.
+        w, x, y, z = self.env.base_quat.unbind(1)
+        yaw = torch.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
+        c, s = yaw.cos(), yaw.sin()
+        vx, vy, vz = velocity.unbind(1)
+        return torch.stack((c*vx + s*vy, -s*vx + c*vy, vz), 1)
+
+    def _reward_rolling(self):
+        """Soft skid-steer prior. This is training feedback only, never an action override."""
+        e = self.env
+        v = e.commands[:, :1]
+        w = e.commands[:, 2:3]
+        speed = e.actions[:, e.io.wheels] * e.env_cfg["wheel_action_scale"] * 0.086
+        goal = v - e.reward_cfg["effective_half_track"] * w * self.sides
+        return torch.exp(-((goal - speed) / 0.32).square()).mean(1) * e.gravity_factor
+
+    def _reward_leg_posture(self):
+        return torch.exp(-self.env.actions[:, self.env.io.legs].square().mean(1) / .25)
 
     # -------------------- 门控与课程 --------------------
     def _compute_obstacle_gate(self) -> torch.Tensor:
@@ -100,7 +118,7 @@ class RewardFunctions:
     # -------------------- Velocity tracking（正向） --------------------
     def _reward_tracking_lin_x_vel(self):
         # 将线速度转到 yaw 对齐坐标系
-        vel_yaw = self._transform_velocity_to_yaw_frame(self.env.robot.get_vel()[:, :3])
+        vel_yaw = self.vel_yaw
         
         err = torch.square(self.env.commands[:, 0] - vel_yaw[:, 0])
         sigma = self.env.reward_cfg.get("tracking_linx_sigma", 0.3)
@@ -108,7 +126,7 @@ class RewardFunctions:
 
     def _reward_tracking_lin_y_vel(self):
         # 将线速度转到 yaw 对齐坐标系
-        vel_yaw = self._transform_velocity_to_yaw_frame(self.env.robot.get_vel()[:, :3])
+        vel_yaw = self.vel_yaw
         
         err = torch.square(self.env.commands[:, 1] - vel_yaw[:, 1])
         sigma = self.env.reward_cfg.get("tracking_liny_sigma", 0.3)
@@ -121,7 +139,7 @@ class RewardFunctions:
 
     def _reward_tracking_lin_xy_yaw_frame(self):
         # 将线速度转到 yaw 对齐坐标系，再做误差
-        vel_yaw = self._transform_velocity_to_yaw_frame(self.env.robot.get_vel()[:, :3])
+        vel_yaw = self.vel_yaw
         err = torch.sum(torch.square(self.env.commands[:, :2] - vel_yaw[:, :2]), dim=1)
         return self._exp01(err, 0.1) * self.env.gravity_factor
 
@@ -134,12 +152,7 @@ class RewardFunctions:
 
     def _reward_tracking_leg_length_pos(self):
         # 以大腿关节为代理：与命令腿长（或目标关节角）误差越小越好
-        # TODO：按你的命令格式对齐 joint 索引；下面仅示例（FL/FR/RL/RR 大腿）
-        thigh_idx = [1, 4, 7, 10]
-        cmd_idx   = [3, 4, 5, 6]
-        err = torch.zeros(self.env.num_envs, device=self.env.device)
-        for t, c in zip(thigh_idx, cmd_idx):
-            err += torch.square(self.env.dof_pos[:, t] - self.env.commands[:, c])
+        err = (self.env.dof_pos[:, self.thigh_idx] - self.env.commands[:, 3:7]).square().mean(1)
         sigma = self.env.reward_cfg.get("tracking_leg_length_sigma", 0.1)
         return self._exp01(err, sigma) * self.env.gravity_factor
 
@@ -179,7 +192,7 @@ class RewardFunctions:
 
         feet_pos_w = torch.stack(
             [self.env.robot.get_link(n).get_pos() for n in self.env.env_cfg["foot_link"]], dim=1)  # [N,4,3]
-        base_w = self.env.base_pos.unsqueeze(1)
+        base_w = self.env.world_pos.unsqueeze(1)
         rel_w  = feet_pos_w - base_w
 
         inv_q = inv_quat(self.env.base_quat)
@@ -223,7 +236,7 @@ class RewardFunctions:
         moving = self._is_moving_significantly()
         foot_w = torch.stack(
             [self.env.robot.get_link(n).get_pos() for n in self.env.env_cfg["foot_link"]], dim=1)  # [N,4,3]
-        rel_w  = foot_w - self.env.base_pos.unsqueeze(1)
+        rel_w  = foot_w - self.env.world_pos.unsqueeze(1)
 
         inv_q = inv_quat(self.env.base_quat)
         feet_b = torch.zeros(self.env.num_envs, 4, 3, device=self.env.device)
@@ -253,6 +266,7 @@ class RewardFunctions:
         moving = self._is_moving_significantly()
         phi = self.env.gait_phase.unsqueeze(1) + self.env.leg_phase_offsets.view(1, 4)
         s   = 0.5 * (1.0 + torch.sin(phi))  # [N,4]
+        s = self.env.last_contacts.float()
         FL, FR, RL, RR = 0, 1, 2, 3
         same_err = torch.square(s[:, FL] - s[:, RR]) + torch.square(s[:, FR] - s[:, RL])
         anti_err = torch.square(s[:, FL] - (1.0 - s[:, FR])) + torch.square(s[:, RR] - (1.0 - s[:, RL]))
@@ -327,6 +341,7 @@ class RewardFunctions:
 
     # -------------------- 总奖励：注册表驱动 + mixer --------------------
     def compute_total_reward(self):
+        self.vel_yaw = self._transform_velocity_to_yaw_frame(self.env.world_vel)
         cfg = self.env.reward_cfg
         mix = cfg.get("mix_weights", {"task": 1.0, "style": 0.5, "safety": 0.6, "energy": 0.2})
 
@@ -344,7 +359,7 @@ class RewardFunctions:
             meta = entry.meta
             layer = meta.get("layer", "task")
             w_def = meta.get("default_weight", 0.0)
-            w = float(user_w.get(key, w_def))
+            w = float(user_w.get(key, 0. if cfg.get("explicit_weights") else w_def))
             if w == 0.0:
                 continue
             fn = getattr(self, entry.attr, None)
@@ -384,7 +399,8 @@ class RewardFunctions:
         r = wT * r_task + wS * r_style + wSa * r_safe - wE * pen_energy
 
         # 生存基线与尺度（稳定 early critic）
-        r = 3.0 * r + 0.02 * self._reward_survive()
+        r = cfg.get("reward_scale", 3.) * r + 0.02 * self._reward_survive()
+        r = r - cfg.get("failure_cost", 0.) * self.env.termination_manager.failure_mask.float()
 
         # 输出分解（用于 episode_sums）
         components = {

@@ -21,8 +21,9 @@ class SimulationManager:
 
     def update_simulation_state(self) -> None:
         """Fetch the latest simulation buffers from Genesis and update tensors."""
+        self.env.world_pos = self.env.robot.get_pos()
         self.env.base_pos[:] = get_relative_terrain_pos(
-            self.env.robot.get_pos(), self.env.terrain_height, self.env.horizontal_scale
+            self.env.world_pos, self.env.terrain_height, self.env.horizontal_scale
         )
         self.env.base_quat[:] = self.env.robot.get_quat()
 
@@ -36,7 +37,8 @@ class SimulationManager:
         )
 
         inv_base_quat = inv_quat(self.env.base_quat)
-        self.env.base_lin_vel[:] = transform_by_quat(self.env.robot.get_vel(), inv_base_quat)
+        self.env.world_vel = self.env.robot.get_vel()
+        self.env.base_lin_vel[:] = transform_by_quat(self.env.world_vel, inv_base_quat)
         self.env.base_lin_acc[:] = (self.env.base_lin_vel[:] - self.env.last_base_lin_vel[:]) / self.env.dt
         self.env.base_ang_vel[:] = transform_by_quat(self.env.robot.get_ang(), inv_base_quat)
         self.env.base_ang_acc[:] = (self.env.base_ang_vel[:] - self.env.last_base_ang_vel[:]) / self.env.dt

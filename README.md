@@ -63,7 +63,7 @@ Key flags:
 - `--exp_name` – experiment identifier used to create `logs/<exp_name>/`
 - `--log_dir` – absolute/relative directory override for logs and checkpoints
 - `--config-override` – apply overrides using dotted keys (e.g. `--config-override train.runner.max_iterations=2000`)
-- `--keep-existing-logs` – skip deleting a pre-existing log directory before the run
+- `--keep-existing-logs` – compatibility flag, non-empty runs are always preserved
 - `--num_envs`, `--device`, `--num_view`, `--[no-]viewer` – control parallelism and visualisation
 
 The stack persists a configuration snapshot (`cfgs.pkl`) next to checkpoints so evaluation or deployment
@@ -86,41 +86,14 @@ TensorBoard can still be used to monitor progress:
 tensorboard --logdir logs/
 ```
 
-## Evaluation
+## Go2W Sim2Sim evaluation
 
-Use [`locomotion/wheel_legged_eval.py`](locomotion/wheel_legged_eval.py) to reload the saved
-configuration bundle and checkpoints for playback:
+See [installation and training](INSTALL.md) and [results](SIM2SIM.md). Use a trusted cfgs.pkl and model_450.pt in the same run directory.
 
-```bash
-python locomotion/wheel_legged_eval.py --exp_name wheel-quadruped-walking --ckpt 8300
-```
-
-The script instantiates the environment through the new factory, restores the PPO runner, and exports
-a TorchScript policy (`policy.pt`) for deployment tests. `locomotion/model_test.py` remains available for
-quick smoke tests without policy loading.
-
-## Gamepad Control
-
-You can use a keyboard/gamepad to control the robot in simulation:
-
-```bash
-python rsl_rl/utils/gamepad_test.py
-```
-
-## Export to ONNX
-
-To export the trained policy (JIT format) to ONNX:
-
-```bash
-python onnx/pt2onnx.py
-```
-
-This produces `policy.onnx` that can be used in real-time inference engines.
-
-## Known Issues
-
-- URDF/Xacro parsing in Genesis may cause joint folding or DOF mismatch; see `调试寄路/记录1.md`
-- Some `.pyc`, `build/`, and `CMakeFiles/` folders should be cleaned in production
+~~~bash
+python locomotion/model_test.py
+python locomotion/wheel_legged_eval.py --log_dir logs/go2w_mixed_450 --ckpt 450 --backend both --seconds 8 --strict
+~~~
 
 ## Credits
 

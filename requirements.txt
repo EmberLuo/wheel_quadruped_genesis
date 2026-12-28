@@ -1,33 +1,13 @@
-# Core Dependencies
-numpy>=1.26.4
-torch>=2.8.0
-torchvision>=0.20.1
-torchaudio>=2.5.1
-tensorboard>=2.19.0
-
-# Simulation & Robotics
-mujoco>=3.3.2
-gymnasium>=0.29.1
-rsl-rl>=1.0.2
-rsl-rl-lib>=2.3.2
-
-# Visualization & Data Processing
-matplotlib>=3.10.3
-opencv-python>=4.11.0
-plotly>=5.24.1
-pillow>=11.1.0
-tqdm>=4.67.1
-
-# ROS Dependencies (Optional)
-catkin-pkg>=1.1.0
-
-# Utilities
+# Linux x86_64, CPython 3.12. Use the bundled rsl_rl (see scripts/setup.sh).
+genesis-world==1.7.0
+quadrants==1.6.0
+mujoco==4.2.0
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
+numpy==1.26.4
+opencv-python==4.11.0.86
+tensorboard==2.19.0
+gymnasium==1.4.0
+pygame==2.6.1
 pyyaml>=6.0.2
-psutil>=7.0.0
-rich>=14.0.0
-
-# Export & Conversion
-onnx>=1.18.0
-
-# Development Tools
-black>=25.1.0

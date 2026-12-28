@@ -33,8 +33,12 @@ def get_relative_terrain_pos(
     base_pos: torch.Tensor, terrain_height: torch.Tensor, horizontal_scale: float
 ) -> torch.Tensor:
     """Perform bilinear interpolation on the terrain to compute relative height."""
+    if terrain_height is None:
+        return base_pos
+    base_pos = base_pos.clone()
     x, y = base_pos[:, 0], base_pos[:, 1]
     fx, fy = x / horizontal_scale, y / horizontal_scale
+    outside = (fx < 0) | (fy < 0) | (fx > terrain_height.shape[1]-1) | (fy > terrain_height.shape[0]-1)
     x0 = torch.floor(fx).int()
     x1 = torch.min(x0 + 1, torch.full_like(x0, terrain_height.shape[1] - 1))
     y0 = torch.floor(fy).int()
@@ -50,7 +54,7 @@ def get_relative_terrain_pos(
     wx = fx - x0
     wy = fy - y0
     height = (1 - wx) * (1 - wy) * Q11 + wx * (1 - wy) * Q21 + (1 - wx) * wy * Q12 + wx * wy * Q22
-    base_pos[:, 2] = base_pos[:, 2] - height
+    base_pos[:, 2] = base_pos[:, 2] - height.masked_fill(outside, 0)
     return base_pos
 
 

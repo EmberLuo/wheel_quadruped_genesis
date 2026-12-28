@@ -10,7 +10,7 @@
 
 ## 功能特性
 
-- **仿真环境**：基于 Genesis 物理引擎构建的自定义 [WheelLeggedEnv](./locomotion/wheel_legged_env.py#L12-L784) 环境（在 [locomotion/wheel_legged_env.py](./locomotion/wheel_legged_env.py) 中），定义了机器人动力学、接触处理、观测和奖励函数以及 RL 算法接口
+- **仿真环境**：基于 Genesis 物理引擎构建的自定义 [WheelLeggedEnv](./locomotion/wheel_legged_env/wheel_legged_env.py) 环境（在 [locomotion/wheel_legged_env/wheel_legged_env.py](./locomotion/wheel_legged_env/wheel_legged_env.py) 中），定义了机器人动力学、接触处理、观测和奖励函数以及 RL 算法接口
   - **三层奖励系统**：实现了任务(task)、风格(style)、安全(safety)和能耗(energy)四层奖励结构
   - **越障门控机制**：通过门控g∈[0,1]平滑切换"滚行 vs 踏步"子项，适应不同地形需求
   - **课程学习联动**：奖励权重随学习进度动态调整，确保训练效果
@@ -24,7 +24,7 @@
   - 在 `logs/` 中记录 TensorBoard 日志以监控训练进度
   - 通过 [utils/gamepad.py](./utils/gamepad.py) 支持游戏手柄/键盘控制
 - **调试支持**：在 `调试寄路/` 目录中的调试日志和调优笔记（中文），记录了修改 URDF 和环境时的常见问题和解决方案（例如，处理固定关节折叠和观测维度不匹配）
-- **游戏手柄遥控**：游戏手柄远程控制支持 (`rsl_rl/utils/gamepad.py`)
+- **游戏手柄遥控**：游戏手柄远程控制支持 (`utils/gamepad.py`)
 - **训练模型**：预训练模型和训练日志可在 `logs/` 中获取
 - **ONNX 导出**：将训练策略转换为 ONNX 格式的脚本 ([onnx/pt2onnx.py](./onnx/pt2onnx.py))
 
@@ -36,7 +36,6 @@ wheel_quadruped_genesis/
 ├── locomotion/             # 训练和仿真脚本
 ├── onnx/                   # 将 JIT 模型转换为 ONNX 的脚本
 ├── rsl_rl/                 # rsl_rl RL 框架的本地副本
-├── 调试寄路/               # 调试日志和故障排除笔记（中文）
 ├── logs/                   # 训练运行的 TensorBoard 日志
 ```
 
@@ -65,7 +64,7 @@ python locomotion/wheel_legged_train.py --config locomotion/config/wheel_legged.
 - `--exp_name`：实验名称，用于创建 `logs/<exp_name>/`
 - `--log_dir`：自定义日志与模型的输出目录
 - `--config-override`：使用点分键值覆盖配置（例：`--config-override train.runner.max_iterations=2000`）
-- `--keep-existing-logs`：保留已存在的日志目录，不在运行前清空
+- `--keep-existing-logs`：兼容参数，已有非空目录始终保留
 - `--num_envs`、`--device`、`--num_view`、`--[no-]viewer`：控制并行环境数与可视化选项
 
 训练过程中会在日志目录保存配置快照 `cfgs.pkl`，便于评估或部署阶段复现环境。覆盖参数按 YAML
@@ -85,38 +84,14 @@ python locomotion/wheel_legged_train.py --config locomotion/config/wheel_legged.
 tensorboard --logdir logs/
 ```
 
-## 评估
+## Go2W 双引擎验收
 
-使用 [`locomotion/wheel_legged_eval.py`](locomotion/wheel_legged_eval.py) 读取保存的配置快照并回放策略：
+见 [安装与训练](INSTALL.md) 和 [实测记录](SIM2SIM.md)。使用可信的 cfgs.pkl 和同目录的 model_450.pt。
 
-```bash
-python locomotion/wheel_legged_eval.py --exp_name wheel-quadruped-walking --ckpt 8300
-```
-
-该脚本通过新的工厂类实例化环境、恢复 PPO 训练器，并导出 TorchScript 策略 (`policy.pt`) 以供部署测试。`locomotion/model_test.py` 仍可用于不加载策略的快速验证。
-
-## 游戏手柄控制
-
-您可以使用键盘/游戏手柄在仿真中控制机器人：
-
-```bash
-python rsl_rl/utils/gamepad_test.py
-```
-
-## 导出到 ONNX
-
-将训练策略（JIT 格式）导出到 ONNX：
-
-```bash
-python onnx/pt2onnx.py
-```
-
-这将生成可用于实时推理引擎的 `policy.onnx`。
-
-## 已知问题
-
-- Genesis 中的 URDF/Xacro 解析可能导致关节折叠或自由度不匹配；参见 `调试寄路/记录1.md`
-- 一些 `.pyc`、`build/` 和 `CMakeFiles/` 文件夹应在生产环境中清理
+~~~bash
+python locomotion/model_test.py
+python locomotion/wheel_legged_eval.py --log_dir logs/go2w_mixed_450 --ckpt 450 --backend both --seconds 8 --strict
+~~~
 
 ## 致谢
 
