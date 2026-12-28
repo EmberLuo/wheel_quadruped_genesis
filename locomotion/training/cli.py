@@ -35,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-c",
         "--config",
         type=str,
-        default=str(Path(__file__).resolve().parents[1] / "config/wheel_legged.yaml"),
+        default=None,
         help="Path to the YAML configuration file.",
     )
     parser.add_argument(
@@ -70,7 +70,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable the interactive viewer.",
     )
     parser.set_defaults(show_viewer=False)
-    parser.add_argument("--resume", type=Path, help="PPO checkpoint to continue for max_iterations additional updates.")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--warm-start", type=Path, help="Load policy and optimizer with fresh episodes.")
+    start.add_argument("--resume", type=Path, help="PPO checkpoint to continue for max_iterations additional updates.")
     parser.add_argument(
         "--config-override",
         dest="config_overrides",

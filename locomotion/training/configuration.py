@@ -87,16 +87,13 @@ def _apply_override(config: MutableMapping[str, Any], dotted_key: str, value: An
     """Apply a dotted-key override onto a nested dictionary."""
 
     segments = dotted_key.split(".")
-    if not segments:
-        raise ValueError("Override key must not be empty")
-
-    cursor: MutableMapping[str, Any] = config
+    cursor = config
     for key in segments[:-1]:
-        next_level = cursor.get(key)
-        if next_level is None or not isinstance(next_level, MutableMapping):
-            next_level = {}
-            cursor[key] = next_level
-        cursor = next_level  # type: ignore[assignment]
+        if not isinstance(cursor.get(key), MutableMapping):
+            raise KeyError(f"Unknown option {dotted_key}")
+        cursor = cursor[key]
+    if segments[-1] not in cursor or isinstance(cursor[segments[-1]], MutableMapping):
+        raise KeyError(f"Expected an existing leaf option, got {dotted_key}")
     cursor[segments[-1]] = value
 
 

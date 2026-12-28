@@ -5,8 +5,6 @@ from __future__ import annotations
 import torch
 
 
-
-
 class CommandManager:
     """Maintain the command buffer and curriculum scaling ranges."""
 
@@ -14,28 +12,13 @@ class CommandManager:
         self.env = env
 
     def init_command_ranges(self) -> None:
-        self.env.command_ranges = torch.zeros(
-            (self.env.num_envs, self.env.num_commands, 2), device=self.env.device, dtype=torch.float32
-        )
-
-        base_range = self.env.command_cfg["base_range"]
-        lin_vel_x = self.env.command_cfg["lin_vel_x_range"]
-        lin_vel_y = self.env.command_cfg["lin_vel_y_range"]
-        ang_vel = self.env.command_cfg["ang_vel_range"]
-        leg_length = self.env.command_cfg["leg_length_range"]
-
-        self.env.command_ranges[:, 0, 0] = lin_vel_x[0] * base_range
-        self.env.command_ranges[:, 0, 1] = lin_vel_x[1] * base_range
-        self.env.command_ranges[:, 1, 0] = lin_vel_y[0] * base_range
-        self.env.command_ranges[:, 1, 1] = lin_vel_y[1] * base_range
-        self.env.command_ranges[:, 2, 0] = ang_vel[0] * base_range
-        self.env.command_ranges[:, 2, 1] = ang_vel[1] * base_range
-
-        for leg_idx in range(3, 7):
-            self.env.command_ranges[:, leg_idx, 0] = leg_length[0]
-            self.env.command_ranges[:, leg_idx, 1] = leg_length[1]
-
-        self.env.scales = torch.full((self.env.num_envs, 2), base_range, device=self.env.device)
+        e = self.env
+        cfg = e.command_cfg
+        bounds = [cfg['lin_vel_x_range'], cfg['lin_vel_y_range'], cfg['ang_vel_range']]
+        bounds.extend([cfg['leg_length_range']] * 4)  # thigh angles, radians
+        e.command_ranges = torch.tensor(bounds, device=e.device, dtype=torch.float32).repeat(e.num_envs, 1, 1)
+        e.command_ranges[:, :3] *= cfg['base_range']
+        e.scales = torch.full((e.num_envs, 2), float(cfg['base_range']), device=e.device)
 
     def resample_commands(self, envs_idx):
         e = self.env

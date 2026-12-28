@@ -21,27 +21,30 @@ class PolicyIO:
                                  if "hip" in names[i] else cfg["joint_action_scale"] for i in self.legs])
         self.low, self.high = tensor([cfg["dof_limit"][names[i]] for i in self.legs]).T
         self.filter_alpha = cfg.get("action_filter_alpha", 0.5)
-        self.actions = torch.zeros_like(self.nominal)
-        self.last_actions = torch.zeros_like(self.nominal)
+        self.filtered_actions = torch.zeros_like(self.nominal)
+        self.previous_filtered = torch.zeros_like(self.nominal)
+        self.applied_actions = torch.zeros_like(self.nominal)
         self.history = torch.zeros(n, obs["history_length"], 50, device=device)
         s = obs["obs_scales"]
         self.command_scale = tensor(obs.get("command_scale", [s["lin_vel"], s["lin_vel"], s["ang_vel"], 1, 1, 1, 1]))
 
     def clear(self, idx):
         self.history[idx] = 0
-        self.actions[idx] = 0
-        self.last_actions[idx] = 0
+        self.applied_actions[idx] = 0
+        self.filtered_actions[idx] = 0
+        self.previous_filtered[idx] = 0
 
     def targets(self, action):
-        self.last_actions.copy_(self.actions)
+        self.previous_filtered.copy_(self.filtered_actions)
         clip = self.cfg["clip_actions"]
-        self.actions.lerp_(action.clamp(-clip, clip), self.filter_alpha)
-        u = self.last_actions if self.cfg["simulate_action_latency"] else self.actions
+        self.filtered_actions.lerp_(action.clamp(-clip, clip), self.filter_alpha)
+        u = self.previous_filtered if self.cfg["simulate_action_latency"] else self.filtered_actions
+        self.applied_actions.copy_(u)
         position = self.nominal[:, self.legs] + u[:, self.legs] * self.leg_scale
         velocity = u[:, self.wheels] * self.cfg["wheel_action_scale"]
         return position.clamp(self.low, self.high), velocity.clamp(-30.1, 30.1)
 
-    def observe(self, ang, gravity, q, dq, commands, *, noisy=False):
+    def observe(self, ang, gravity, q, dq, commands, *, noisy=False, rows=slice(None), advance=True):
         noise = self.obs["noise"]
 
         def sensor(x, name):
@@ -51,10 +54,11 @@ class PolicyIO:
             return x + torch.randn_like(x) * std + torch.empty_like(x).uniform_(-width, width)
 
         s = self.obs["obs_scales"]
-        frame = torch.cat((sensor(ang, "ang_vel") * s["ang_vel"], sensor(gravity, "gravity"),
-                           sensor(q[:, self.legs] - self.nominal[:, self.legs], "dof_pos") * s["dof_pos"],
-                           sensor(dq, "dof_vel") * s["dof_vel"], self.actions), dim=1)
+        frame = torch.cat((sensor(ang[rows], "ang_vel") * s["ang_vel"], sensor(gravity[rows], "gravity"),
+                           sensor((q[rows] - self.nominal[rows])[:, self.legs], "dof_pos") * s["dof_pos"],
+                           sensor(dq[rows], "dof_vel") * s["dof_vel"], self.filtered_actions[rows]), dim=1)
         # Concatenate before shifting. The returned tensor must not alias mutable buffers in PPO.
-        frames = torch.cat((self.history, frame[:, None]), dim=1)
-        self.history.copy_(frames[:, 1:])
-        return torch.cat((frames.flatten(1), commands * self.command_scale), dim=1)
+        frames = torch.cat((self.history[rows], frame[:, None]), dim=1)
+        if advance:
+            self.history[rows] = frames[:, 1:]
+        return torch.cat((frames.flatten(1), commands[rows] * self.command_scale), dim=1)

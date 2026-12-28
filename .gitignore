@@ -49,8 +49,7 @@ conda/
 *.swo
 
 # Training logs and checkpoints
-logs/*
-!logs/analyze_results.md
+logs/
 *.pt
 events.out.tfevents.*
 wandb/
@@ -83,8 +82,13 @@ install/
 # Debug files
 *.log
 core.*
-debug_record/*
-!debug_record/record_1.md
+debug_record/
+reports/
+evaluation/
+/SIM2SIM.md
+/CODE_REVIEW*.md
+/DEBUG*.md
+/*_REPORT.md
 
 # Terrain assets (large files)
 terrain/png/*

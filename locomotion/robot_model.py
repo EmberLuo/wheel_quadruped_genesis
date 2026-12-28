@@ -7,7 +7,7 @@ import mujoco
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def robot_xml(cfg, *, ground=False):
+def robot_xml(cfg, *, ground=False, terrain=None):
     """Preserve URDF axes, joint limits, inertia and rigid attachments.
 
     The DAE wheel bounds in metres are x,z = +/-0.085964 and
@@ -39,12 +39,20 @@ def robot_xml(cfg, *, ground=False):
             joint.set("damping", str(cfg["damping"]))
     for body in world.iter("body"):
         for geom in body.findall("geom"):
-            geom.set("friction", "0.8 0.005 0.0001")
+            geom.set("friction", f"{cfg.get('friction', 0.8)} 0.005 0.0001")
             if body.get("name") in cfg["foot_link"]:
                 geom.set("rgba", "0.12 0.14 0.18 1")
     if ground:
         ET.SubElement(world, "geom", name="ground", type="plane", size="0 0 0.1",
-                      friction="0.8 0.005 0.0001", contype="2", conaffinity="1")
+                      friction=f"{cfg.get('ground_friction', 0.1)} 0.005 0.0001", contype="2", conaffinity="1")
+        if terrain is not None:
+            field, scale, dz = terrain
+            rx, ry = ((n - 1) * scale / 2 for n in field.shape)
+            asset = ET.SubElement(root, "asset")
+            ET.SubElement(asset, "hfield", name="map", nrow=str(field.shape[1]), ncol=str(field.shape[0]),
+                          size=f"{rx} {ry} {255 * dz} 0.1")
+            ET.SubElement(world, "geom", name="terrain", type="hfield", hfield="map", pos=f"{rx} {ry} 0",
+                          friction=world.find("geom[@name='ground']").get("friction"), contype="2", conaffinity="1")
         for geom in base.iter("geom"):
             geom.attrib.update(contype="1", conaffinity="2")
     return ET.tostring(root, encoding="unicode")

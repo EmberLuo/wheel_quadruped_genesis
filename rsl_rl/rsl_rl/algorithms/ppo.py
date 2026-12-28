@@ -104,9 +104,16 @@ class PPO:
     def process_env_step(self, rewards, dones, infos):
         self.transition.rewards = rewards.clone()
         self.transition.dones = dones
-        # Bootstrapping on time outs
+        # Only truncations continue in value space. GAE still stops at every reset.
         if 'time_outs' in infos:
-            self.transition.rewards += self.gamma * torch.squeeze(self.transition.values * infos['time_outs'].unsqueeze(1).to(self.device), 1)
+            mask = infos['time_outs'].to(self.device).bool()
+            terminal = infos.get('terminal_observations')
+            if terminal is not None:
+                with torch.no_grad():
+                    values = self.actor_critic.evaluate(terminal.to(self.device)).flatten()
+                self.transition.rewards[mask] += self.gamma * values
+            elif mask.any():
+                raise ValueError('Missing pre-reset critic observations for timeout')
 
         # Record the transition
         self.storage.add_transitions(self.transition)

@@ -5,18 +5,33 @@ import torch
 
 from .policy_io import PolicyIO
 from .robot_model import robot_xml
+from .terrain import above_ground, eval_origin, read_field
+from .termination import failed
 
 
 class MuJoCoEnv:
-    def __init__(self, bundle):
+    def __init__(self, bundle, terrain=False):
         cfg = self.cfg = bundle.environment
         self.io = PolicyIO(cfg, bundle.observations, 1, "cpu")
         self.dt = cfg.get("control_dt", .01)
         self.substeps = cfg.get("substeps", 4)
-        m = self.model = mj.MjModel.from_xml_string(robot_xml(cfg, ground=True))
+        self.start = np.array(cfg['base_init_pos']['urdf'], dtype=float)
+        t = bundle.terrain
+        self.scale = t['horizontal_scale']
+        self.heights = None
+        hfield = None
+        if terrain:
+            field = read_field(t)
+            hfield = field, self.scale, t['vertical_scale']
+            self.start += eval_origin(t, field)
+            self.heights = torch.tensor(field) * t['vertical_scale']
+        m = self.model = mj.MjModel.from_xml_string(robot_xml(cfg, ground=True, terrain=hfield))
+        if terrain:
+            # MuJoCo stores the x index inside each y row, normalized to [0,1].
+            m.hfield_data[:] = field.T.ravel() / 255.
         m.opt.timestep = self.dt / self.substeps
         wheels = {m.body(name).id for name in cfg["foot_link"]}
-        self.forbidden = np.array([b != 0 and b not in wheels for b in m.geom_bodyid])
+        self.forbidden = np.array([b != 0 and b not in wheels for b in range(m.nbody)])
         self.data = mj.MjData(m)
         names = cfg["joint_names"]
         self.qidx = np.array([m.joint(name).qposadr[0] for name in names])
@@ -29,7 +44,10 @@ class MuJoCoEnv:
     def reset(self):
         d = self.data
         mj.mj_resetData(self.model, d)
-        d.qpos[:3] = self.cfg["base_init_pos"]["urdf"]
+        self.commands.zero_()
+        self.age = 0
+        self.failure = self.body_contact = False
+        d.qpos[:3] = self.start
         d.qpos[3:7] = self.cfg["base_init_quat"]
         d.qpos[self.qidx] = [self.cfg["joint_init_angles"][name] for name in self.cfg["joint_names"]]
         mj.mj_forward(self.model, d)
@@ -51,7 +69,7 @@ class MuJoCoEnv:
         mj.mju_quat2Mat(rotation, d.qpos[3:7])
         rotation = rotation.reshape(3, 3)
         # Free-joint translations are world-frame, rotational velocities are body-frame.
-        self.base_pos = self._row(d.qpos[:3])
+        self.base_pos = above_ground(self._row(d.qpos[:3]), self.heights, self.scale)
         self.base_lin_vel = self._row(rotation.T @ d.qvel[:3])
         self.base_ang_vel = self._row(d.qvel[3:6])
         self.projected_gravity = self._row(-rotation[2])
@@ -70,8 +88,20 @@ class MuJoCoEnv:
             torque[self.wheels] = c["wheel_kv"] * (v - dq[self.wheels])
             d.qfrc_applied[self.vidx] = np.clip(torque, -self.limit, self.limit)
             mj.mj_step(self.model, d)
-            if d.ncon and self.forbidden[d.contact.geom].any():
-                self.body_contact = True
+        self.age += 1
+        # Sum the last substep's world contact forces per non-wheel body, like Genesis.
+        forces = np.zeros((self.model.nbody, 3))
+        wrench = np.empty(6)
+        for i, contact in enumerate(d.contact):
+            a, b = self.model.geom_bodyid[contact.geom]
+            if self.forbidden[a] or self.forbidden[b]:
+                mj.mj_contactForce(self.model, d, i, wrench)
+                world = contact.frame.reshape(3, 3).T @ wrench[:3]
+                forces[a] -= world
+                forces[b] += world
+        peak = np.linalg.norm(forces[self.forbidden], axis=1).max()
+        self.body_contact = bool(peak > c.get('contact_threshold_n', 1.))
+        self.failure = bool(failed(c, self.dt, self.age, self._row(d.qpos[3:7]), float(peak)))
         if d.warning.number.any():
             raise FloatingPointError(f"MuJoCo warning counters: {d.warning.number}")
         self._observe()

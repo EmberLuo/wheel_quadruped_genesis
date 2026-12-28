@@ -23,13 +23,13 @@ class CurriculumLearning:
             lower, upper = e.command_cfg[limits]
             e.command_ranges[ids, axis, 0] = scale * lower
             e.command_ranges[ids, axis, 1] = scale * upper
-        e.curriculum_progress = e.scales.mean()
 
 
 class DomainRandomization:
     def __init__(self, env):
         self.env = env
         self.mass = env.robot.get_links_mass()[0].clone()
+        self.inertia = env.robot.get_links_inertia()[0].clone()
         self.com = env.robot.get_links_COM()[0].clone()
 
     def apply_randomization(self, ids):
@@ -46,13 +46,16 @@ class DomainRandomization:
         r.set_friction_ratio(sample("friction_ratio_range", 4), e.feet_indices, ids)
         shift = sample("random_other_mass_shift_range", r.n_links)
         shift[:, 0:1] = sample("random_base_mass_shift_range", 1)
-        r.set_links_mass((self.mass + shift).clamp_min(0.01), envs_idx=ids)
-        dc = torch.empty((n, r.n_links, 3), device=e.device).uniform_(-0.5, 0.5)
+        mass = (self.mass + shift).clamp_min(.01)
+        r.set_links_mass(mass, envs_idx=ids)
+        r.set_links_inertia(self.inertia * (mass / self.mass)[..., None, None], envs_idx=ids)
+        dc = torch.empty((n, r.n_links, 3), device=e.device).uniform_(-1., 1.)
         dc[:, 0] *= c["random_base_com_shift"]
         dc[:, 1:] *= c["random_other_com_shift"]
         r.set_links_COM(self.com + dc, envs_idx=ids)
         r.set_dofs_kp(e.kp[ids] * sample("random_KP"), e.motors_dof_idx, ids)
         r.set_dofs_kv(e.kv[ids] * sample("random_KV"), e.motors_dof_idx, ids)
-        e.io.nominal[ids] = e.basic_default_dof_pos + sample("random_default_joint_angles")
+        # Encoder reads q + offset. The position servo sees the same sensor as the actor.
+        e.io.nominal[ids] = e.basic_default_dof_pos - sample("encoder_offset_rad")
         r.set_dofs_damping(sample("damping_range") * e.env_cfg["damping"], e.motors_dof_idx, ids)
         r.set_dofs_armature(sample("dof_armature_range"), e.motors_dof_idx, ids)

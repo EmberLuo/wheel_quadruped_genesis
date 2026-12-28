@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Tuple
 import genesis as gs
+import torch
 
 from rsl_rl.runners import OnPolicyRunner
 
 from .cli import parse_args
-from .configuration import ConfigBundle, dump_config_bundle, load_config_bundle
+from .configuration import ConfigBundle, dump_config_bundle, load_config_bundle, load_serialized_bundle
 from .env_factory import EnvFactory
 from .logging_utils import setup_logging
 
@@ -19,12 +21,24 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
     if args is None:
         args = parse_args()
 
-    bundle = load_config_bundle(
-        args.config,
-        overrides=args.config_overrides,
-        experiment_name=args.exp_name,
-        max_iterations=args.max_iterations,
-    )
+    saved_scene = None
+    if args.resume:
+        saved = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
+        saved_scene = saved.get('environment', {}).get('description')
+        del saved
+    if saved_scene is not None:
+        if args.config or args.config_overrides:
+            raise ValueError('Full resume uses the original configuration. Use --warm-start to change it.')
+        bundle = load_serialized_bundle(args.resume.with_name('cfgs.pkl'))
+        if args.max_iterations is not None:
+            bundle.train['runner']['max_iterations'] = args.max_iterations
+    else:
+        bundle = load_config_bundle(
+            args.config or Path(__file__).resolve().parents[1] / 'config/wheel_legged.yaml',
+            overrides=args.config_overrides,
+            experiment_name=args.exp_name,
+            max_iterations=args.max_iterations,
+        )
 
     iterations = bundle.train["runner"]["max_iterations"]
     if args.num_envs < 1 or iterations < 1:
@@ -42,13 +56,15 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
         train_mode=True,
         show_viewer=args.show_viewer,
         num_view=args.num_view,
+        extra_env_kwargs={'saved_scene': saved_scene},
     )
 
     try:
         runner = OnPolicyRunner(env, bundle.train, log_dir, device=args.device)
-        if getattr(args, "resume", None) is not None:
-            runner.load(args.resume)
-            bundle.train["runner"]["resume_path"] = str(args.resume.resolve())
+        source = args.resume or args.warm_start
+        if source:
+            runner.load(source, warm_start=bool(args.warm_start))
+            bundle.train["runner"]["resume_path"] = str(source.resolve())
         dump_config_bundle(log_dir, bundle)
         runner.learn(num_learning_iterations=iterations, init_at_random_ep_len=True)
     finally:
