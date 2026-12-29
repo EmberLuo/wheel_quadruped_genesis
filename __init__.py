@@ -1,10 +1,18 @@
-"""wheel_quadruped_genesis - A wheel-quadruped locomotion simulator and reinforcement learning framework"""
+"""Public Go2W API. Import simulation and training only on demand."""
+from importlib import import_module
+from importlib.metadata import version
 
-from locomotion.wheel_legged_env import WheelLeggedEnv
-from rsl_rl.runners import OnPolicyRunner
-from rsl_rl.algorithms import PPO
-
-__version__ = '1.0.0'
+__version__ = version('wheel_quadruped_genesis')
 __author__ = 'EmberLuo'
+_exports = {
+    'WheelLeggedEnv': 'locomotion.wheel_legged_env',
+    'OnPolicyRunner': 'rsl_rl.runners',
+    'PPO': 'rsl_rl.algorithms',
+}
+__all__ = list(_exports)
 
-__all__ = ['WheelLeggedEnv', 'OnPolicyRunner', 'PPO']
+
+def __getattr__(name):
+    if name not in _exports:
+        raise AttributeError(name)
+    return getattr(import_module(_exports[name]), name)

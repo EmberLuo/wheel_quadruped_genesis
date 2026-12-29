@@ -151,12 +151,25 @@ class OnPolicyRunner:
             'Tracking/yaw_mae': yaw,
             'Episode/count': env.finished,
         }
+        if self.alg.dream_stats is not None:
+            for name, value in zip(('velocity', 'reconstruction', 'kl'), self.alg.dream_stats):
+                stats['Dream/' + name] = value
+            if env.grid:
+                for i, name in enumerate(('rough', 'flat', 'mountain', 'pit')):
+                    mask = env.tile_type == i
+                    stats['Curriculum/' + name + '_level'] = (env.stair_level * mask).sum() / mask.sum().clamp_min(1)
+                stats['Curriculum/stair_level'] = (env.stair_level * env.on_stairs).sum() / env.on_stairs.sum().clamp_min(1)
         failure = 'n/a'
         if env.finished:
             episodes = locs['ep_infos']
             for key in episodes[0].keys() - {'count'}:
                 total = sum(info[key] * info['count'] for info in episodes)
                 stats['Episode/' + key] = total / env.finished
+            if getattr(env, 'grid', None):
+                for name in ('mountain', 'pit'):
+                    share = stats['Episode/' + name + '_fraction']
+                    if share > 0:
+                        stats['Curriculum/' + name + '_pass_rate'] = stats['Episode/' + name + '_completed'] / share
             failure = f'{env.failures.item() / env.finished:.4f}'
             stats['Train/mean_reward'] = stats['Episode/return']
             stats['Train/mean_episode_length'] = stats['Episode/length']

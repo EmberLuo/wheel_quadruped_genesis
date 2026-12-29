@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 import torch
 
-from .robot_model import ROOT
+from .paths import ROOT
 
 
 def read_field(cfg, train=False):

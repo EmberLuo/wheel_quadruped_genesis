@@ -6,23 +6,24 @@ class CurriculumLearning:
     def __init__(self, env):
         self.env = env
 
-    def update_commands(self, ids):
+    def update_commands(self, scores):
         e = self.env
-        if not e.curriculum_cfg.get("enabled", True):
+        cfg = e.curriculum_cfg
+        if not cfg['enabled']:
             return
-        # Errors are time means for each robot, independent of the batch size.
-        error = e.tracking_sum[ids] / e.episode_lengths[ids, None].clamp_min(1)
-        for col, axis, key, limits in ((0, 0, "lin", "lin_vel_x_range"), (1, 2, "ang", "ang_vel_range")):
-            low, high = e.curriculum_cfg[key + "_vel_err_range"]
-            step = e.curriculum_cfg["curriculum_" + key + "_vel_step"]
-            minimum = e.curriculum_cfg["curriculum_" + key + "_vel_min_range"]
-            ok = (error[:, col] < low) & ~e.termination_manager.failure_mask[ids]
-            bad = (error[:, col] > high) | e.termination_manager.failure_mask[ids]
-            scale = (e.scales[ids, col] + step * (ok.float() - bad.float())).clamp(minimum, 1.)
-            e.scales[ids, col] = scale
-            lower, upper = e.command_cfg[limits]
-            e.command_ranges[ids, axis, 0] = scale * lower
-            e.command_ranges[ids, axis, 1] = scale * upper
+        # One full episode window of tracking scores, including short tile episodes.
+        fast = e.command_manager.fast
+        groups = torch.stack((fast, ~fast)).float()
+        e.speed_stats[:, 0] += (groups * scores).sum(1)
+        e.speed_stats[:, 1] += groups.sum(1)
+        e.speed_clock += 1
+        ready = e.speed_clock >= e.max_episode_length
+        good = (e.speed_stats[:, 0] > cfg['tracking_threshold'] * e.speed_stats[:, 1]).all()
+        increase = (ready & good & fast).float() * cfg['speed_step']
+        e.command_ranges[:, 0, 0].sub_(increase).clamp_(min=-cfg['max_speed'])
+        e.command_ranges[:, 0, 1].add_(increase).clamp_(max=cfg['max_speed'])
+        e.speed_stats.mul_(~ready)
+        e.speed_clock.remainder_(e.max_episode_length)
 
 
 class DomainRandomization:

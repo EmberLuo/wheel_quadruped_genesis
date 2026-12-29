@@ -10,8 +10,8 @@ Run from the repository root in the environment described in [INSTALL.md](INSTAL
 
 ~~~bash
 python locomotion/model_test.py
-python locomotion/wheel_legged_train.py -B 1024 --max_iterations 350 --log_dir logs/new_run
-python locomotion/wheel_legged_eval.py --log_dir logs/new_run --ckpt 350 --backend both --seconds 8 --strict
+python locomotion/wheel_legged_train.py -B 1024 --max_iterations 350 --log_dir logs/go2w_main
+python locomotion/wheel_legged_eval.py --log_dir logs/go2w_main --ckpt 350 --backend both --seconds 8 --strict
 ~~~
 
 Use the printed run directory. Add --terrain for the shared evaluation map. Evaluation results are saved under the run directory. Use --resume for full checkpoints and --warm-start when changing the scene or configuration.

@@ -15,25 +15,23 @@ class CommandManager:
         e = self.env
         cfg = e.command_cfg
         bounds = [cfg['lin_vel_x_range'], cfg['lin_vel_y_range'], cfg['ang_vel_range']]
-        bounds.extend([cfg['leg_length_range']] * 4)  # thigh angles, radians
         e.command_ranges = torch.tensor(bounds, device=e.device, dtype=torch.float32).repeat(e.num_envs, 1, 1)
-        e.command_ranges[:, :3] *= cfg['base_range']
-        e.scales = torch.full((e.num_envs, 2), float(cfg['base_range']), device=e.device)
+        # Interleave speed groups so every terrain gets both groups.
+        self.fast = torch.arange(e.num_envs, device=e.device) % 5 == 0
 
     def resample_commands(self, envs_idx):
         e = self.env
-        bounds = e.command_ranges[envs_idx]
-        low, high = bounds.unbind(-1)
+        low, high = e.command_ranges[envs_idx].unbind(-1)
         commands = torch.lerp(low, high, torch.rand_like(low))
-        # Include stops, pure turns and straight lines alongside combined commands.
-        kind = torch.rand(len(envs_idx), device=e.device)
-        commands[:, 0] *= kind >= 0.20
-        commands[:, 1] *= kind >= 0.50
-        commands[:, 2] *= ((kind >= 0.1) & (kind < 0.2)) | (kind >= 0.50)
+        commands[:, 1] *= commands[:, 0].abs() < 1.
+        commands[:, :2] *= commands[:, :2].norm(dim=1, keepdim=True) > .2
+        e.heading[envs_idx] = torch.empty_like(commands[:, 0]).uniform_(-torch.pi, torch.pi)
         e.commands[envs_idx] = commands
 
-    def set_commands(self, envs_idx, commands) -> None:
-        self.env.commands[envs_idx] = torch.as_tensor(commands, device=self.env.device, dtype=torch.float32)
-
+    def update_heading(self, ids=slice(None)):
+        e = self.env
+        forward = e.forward_world[ids]
+        delta = e.heading[ids] - torch.atan2(forward[:, 1], forward[:, 0])
+        e.commands[ids, 2] = (.5 * torch.atan2(delta.sin(), delta.cos())).clamp(-2., 2.)
 
 __all__ = ["CommandManager"]

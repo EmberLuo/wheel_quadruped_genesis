@@ -43,7 +43,7 @@ class ActorCritic(nn.Module):
                         actor_hidden_dims=[256, 256, 256],
                         critic_hidden_dims=[256, 256, 256],
                         activation='elu',
-                        init_noise_std=1.0,
+                        init_noise_std=1.0, dream=None,
                         **kwargs):
         if kwargs:
             print("ActorCritic.__init__ got unexpected arguments, which will be ignored: " + str([key for key in kwargs.keys()]))
@@ -52,6 +52,11 @@ class ActorCritic(nn.Module):
         activation = get_activation(activation)
 
         mlp_input_dim_a = num_actor_obs
+        if dream is not None:
+            from .dream import DreamActor, DreamLoss, FRAME, OBS_DIM
+            if num_actor_obs != OBS_DIM:
+                raise ValueError(f'Dream expects {OBS_DIM} inputs, got {num_actor_obs}')
+            mlp_input_dim_a = FRAME + 3 + dream["latent_dim"]
         mlp_input_dim_c = num_critic_obs
 
         # Policy
@@ -65,6 +70,10 @@ class ActorCritic(nn.Module):
                 actor_layers.append(nn.Linear(actor_hidden_dims[l], actor_hidden_dims[l + 1]))
                 actor_layers.append(activation)
         self.actor = nn.Sequential(*actor_layers)
+        self.auxiliary = None
+        if dream is not None:
+            self.actor = DreamActor(self.actor, dream['latent_dim'])
+            self.auxiliary = DreamLoss(**dream)
 
         # Value function
         critic_layers = []

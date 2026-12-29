@@ -1,13 +1,12 @@
 """One free-base model for the two engines, compiled from the Go2W URDF."""
-from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import mujoco
 
-ROOT = Path(__file__).resolve().parents[1]
+from .paths import ROOT
 
 
-def robot_xml(cfg, *, ground=False, terrain=None):
+def robot_xml(cfg, *, ground=False, terrain=None, stairs=None):
     """Preserve URDF axes, joint limits, inertia and rigid attachments.
 
     The DAE wheel bounds in metres are x,z = +/-0.085964 and
@@ -45,6 +44,13 @@ def robot_xml(cfg, *, ground=False, terrain=None):
     if ground:
         ET.SubElement(world, "geom", name="ground", type="plane", size="0 0 0.1",
                       friction=f"{cfg.get('ground_friction', 0.1)} 0.005 0.0001", contype="2", conaffinity="1")
+        if stairs is not None:
+            for i, (x0, x1, h) in enumerate(stairs.boxes):
+                ET.SubElement(world, "geom", name=f"step_{i}", type="box",
+                              pos=f"{(x0+x1)/2} {stairs.width/2} {h/2}",
+                              size=f"{(x1-x0)/2} {stairs.width/2} {h/2}",
+                              friction=world.find("geom[@name='ground']").get("friction"),
+                              contype="2", conaffinity="1")
         if terrain is not None:
             field, scale, dz = terrain
             rx, ry = ((n - 1) * scale / 2 for n in field.shape)

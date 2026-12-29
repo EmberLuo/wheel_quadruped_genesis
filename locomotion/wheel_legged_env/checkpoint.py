@@ -4,7 +4,7 @@ import torch
 
 
 ENV_BUFFERS = ('obs_buf', 'episode_length_buf', 'episode_lengths', 'terrain_buf', 'commands',
-               'command_ranges', 'scales', 'tracking_sum')
+               'command_ranges', 'heading', 'travel_budget', 'speed_stats', 'speed_clock', 'stair_level', 'on_stairs', 'tile_type')
 IO_BUFFERS = ('history', 'filtered_actions', 'previous_filtered', 'applied_actions', 'nominal')
 
 
@@ -16,6 +16,7 @@ def capture(env):
     return {
         'description': description.getvalue(),
         'digest': scene.digest,
+        'contacts': env.contact_force.clone(),
         'steps': sim.steps,
         'modified': sim.solvers_is_modified,
         'stale': sim.solvers_is_input_stale,
@@ -42,8 +43,18 @@ def restore(env, state):
         for key, value in solver.arrays.items():
             torch.as_tensor(value).copy_(saved[key])
     env.scene.__setstate__(scene)
+    # Genesis does not expose contact forces until the first post-restore step.
+    contacts = env.contact_force
     env._read_state()
+    if 'contacts' in state:
+        env.contact_force = state['contacts'].to(env.device).clone()
+    elif env.contact_force is None:
+        if env.num_privileged_obs:
+            raise ValueError('Missing saved critic contacts. Use --warm-start.')
+        env.contact_force = torch.zeros_like(contacts)
     for key in ENV_BUFFERS:
+        if key in ('stair_level', 'on_stairs', 'tile_type') and key not in state['env'] and not env.grid:
+            continue
         getattr(env, key).copy_(state['env'][key])
     for key in IO_BUFFERS:
         getattr(env.io, key).copy_(state['io'][key])

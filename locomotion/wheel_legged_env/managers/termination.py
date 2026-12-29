@@ -9,6 +9,12 @@ class TerminationManager:
     def check_termination(self):
         e = self.env
         force = e.contact_force[:, self.forbidden].norm(dim=-1).amax(1)
+        self.body_contact = force > e.env_cfg.get('contact_threshold_n', 1.)
+        if e.env_cfg.get('base_contact_only'):
+            force = e.contact_force[:, 0].norm(dim=-1)
         self.failure_mask = failed(e.env_cfg, e.dt, e.episode_lengths, e.base_quat, force)
-        self.timeout_mask = (e.episode_length_buf >= e.max_episode_length) & ~self.failure_mask
+        truncated = e.episode_length_buf >= e.max_episode_length
+        if e.grid:
+            truncated |= e.grid.reached(e)
+        self.timeout_mask = truncated & ~self.failure_mask
         return self.failure_mask | self.timeout_mask

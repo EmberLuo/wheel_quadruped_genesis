@@ -6,11 +6,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from ..paths import LOGS
 
-def setup_logging(exp_name: str, log_dir: Optional[str] = None, *, clean: bool = True) -> str:
+
+def setup_logging(exp_name: str, log_dir: Optional[str] = None) -> str:
     """Prepare the logging directory for a new training run."""
 
-    base_dir = Path(log_dir) if log_dir is not None else Path(__file__).resolve().parents[2] / "logs" / exp_name
+    base_dir = Path(log_dir) if log_dir is not None else LOGS / exp_name
     if base_dir.exists() and any(base_dir.iterdir()):
         base_dir = base_dir / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     base_dir.mkdir(parents=True, exist_ok=True)

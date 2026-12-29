@@ -10,7 +10,7 @@ from .termination import failed
 
 
 class MuJoCoEnv:
-    def __init__(self, bundle, terrain=False):
+    def __init__(self, bundle, terrain=False, *, course=None):
         cfg = self.cfg = bundle.environment
         self.io = PolicyIO(cfg, bundle.observations, 1, "cpu")
         self.dt = cfg.get("control_dt", .01)
@@ -20,13 +20,24 @@ class MuJoCoEnv:
         self.scale = t['horizontal_scale']
         self.heights = None
         hfield = None
-        if terrain:
+        self.course = course
+        if course is not None:
+            if terrain:
+                raise ValueError('Choose a PNG terrain or a course')
+            self.start += course.origin()
+            if course.kind == 'rough':
+                self.scale = course.resolution
+                field = course.field()
+                hfield = field, self.scale, course.relief / 255.
+                self.heights = torch.tensor(field) * hfield[2]
+        elif terrain:
             field = read_field(t)
             hfield = field, self.scale, t['vertical_scale']
             self.start += eval_origin(t, field)
             self.heights = torch.tensor(field) * t['vertical_scale']
-        m = self.model = mj.MjModel.from_xml_string(robot_xml(cfg, ground=True, terrain=hfield))
-        if terrain:
+        self.model_xml = robot_xml(cfg, ground=True, terrain=hfield, stairs=course)
+        m = self.model = mj.MjModel.from_xml_string(self.model_xml)
+        if hfield is not None:
             # MuJoCo stores the x index inside each y row, normalized to [0,1].
             m.hfield_data[:] = field.T.ravel() / 255.
         m.opt.timestep = self.dt / self.substeps
@@ -56,8 +67,7 @@ class MuJoCoEnv:
         return self.obs_buf, None
 
     def set_commands(self, idx, commands):
-        self.commands[idx] = torch.as_tensor(commands)
-        self.obs_buf[:, -7:] = self.commands * self.io.command_scale
+        self.io.set_commands(self.obs_buf, self.commands, idx, commands)
 
     @staticmethod
     def _row(x):
@@ -70,11 +80,21 @@ class MuJoCoEnv:
         rotation = rotation.reshape(3, 3)
         # Free-joint translations are world-frame, rotational velocities are body-frame.
         self.base_pos = above_ground(self._row(d.qpos[:3]), self.heights, self.scale)
+        if self.course is not None and self.heights is None:
+            self.base_pos = self.course.stair_height(self.base_pos)
         self.base_lin_vel = self._row(rotation.T @ d.qvel[:3])
         self.base_ang_vel = self._row(d.qvel[3:6])
         self.projected_gravity = self._row(-rotation[2])
         self.obs_buf = self.io.observe(self.base_ang_vel, self.projected_gravity,
                                        self._row(d.qpos[self.qidx]), self._row(d.qvel[self.vidx]), self.commands)
+
+    def motor_torque(self, qpos, qvel, position, velocity):
+        """Same per-substep PD and force limits in the player and batched gait training."""
+        dq = qvel[..., self.vidx]
+        torque = -self.cfg['joint_kv'] * dq
+        torque[..., self.legs] += self.cfg['joint_kp'] * (position - qpos[..., self.qidx[self.legs]])
+        torque[..., self.wheels] = self.cfg['wheel_kv'] * (velocity - dq[..., self.wheels])
+        return np.clip(torque, -self.limit, self.limit)
 
     def step(self, actions):
         d, c = self.data, self.cfg
@@ -82,11 +102,7 @@ class MuJoCoEnv:
         q, v = pos[0].numpy(), vel[0].numpy()
         self.body_contact = False
         for _ in range(self.substeps):
-            dq = d.qvel[self.vidx]
-            torque = -c["joint_kv"] * dq
-            torque[self.legs] += c["joint_kp"] * (q - d.qpos[self.qidx[self.legs]])
-            torque[self.wheels] = c["wheel_kv"] * (v - dq[self.wheels])
-            d.qfrc_applied[self.vidx] = np.clip(torque, -self.limit, self.limit)
+            d.qfrc_applied[self.vidx] = self.motor_torque(d.qpos, d.qvel, q, v)
             mj.mj_step(self.model, d)
         self.age += 1
         # Sum the last substep's world contact forces per non-wheel body, like Genesis.
@@ -101,6 +117,8 @@ class MuJoCoEnv:
                 forces[b] += world
         peak = np.linalg.norm(forces[self.forbidden], axis=1).max()
         self.body_contact = bool(peak > c.get('contact_threshold_n', 1.))
+        if c.get('base_contact_only'):
+            peak = np.linalg.norm(forces[self.model.body('base').id])
         self.failure = bool(failed(c, self.dt, self.age, self._row(d.qpos[3:7]), float(peak)))
         if d.warning.number.any():
             raise FloatingPointError(f"MuJoCo warning counters: {d.warning.number}")

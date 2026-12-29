@@ -1,6 +1,10 @@
 """The policy interface shared by Genesis, exported actors and MuJoCo."""
 import torch
 
+from rsl_rl.modules import dream as layout
+
+from .training.configuration import validate_observations
+
 
 class PolicyIO:
     def __init__(self, cfg, obs, n, device):
@@ -10,23 +14,20 @@ class PolicyIO:
         self.wheels = [i for i, name in enumerate(names) if cfg["joint_type"][name] == "wheel"]
         if len(self.legs) != 12 or len(self.wheels) != 4 or len(set(names)) != 16:
             raise ValueError("Go2W needs 12 leg and 4 distinct wheel joints")
-        if obs["num_slice_obs"] != 50 or obs["num_obs"] != (obs["history_length"] + 1) * 50 + 7:
-            raise ValueError("Expected (history_length + 1) x 50 sensor values and 7 commands")
+        validate_observations(obs)
 
         def tensor(x):
             return torch.as_tensor(x, device=device, dtype=torch.float32)
 
         self.nominal = tensor([cfg["default_joint_angles"][name] for name in names]).repeat(n, 1)
-        self.leg_scale = tensor([cfg.get("hip_action_scale", cfg["joint_action_scale"])
+        self.leg_scale = tensor([cfg["hip_action_scale"]
                                  if "hip" in names[i] else cfg["joint_action_scale"] for i in self.legs])
-        self.low, self.high = tensor([cfg["dof_limit"][names[i]] for i in self.legs]).T
-        self.filter_alpha = cfg.get("action_filter_alpha", 0.5)
+        self.filter_alpha = cfg["action_filter_alpha"]
         self.filtered_actions = torch.zeros_like(self.nominal)
         self.previous_filtered = torch.zeros_like(self.nominal)
         self.applied_actions = torch.zeros_like(self.nominal)
-        self.history = torch.zeros(n, obs["history_length"], 50, device=device)
-        s = obs["obs_scales"]
-        self.command_scale = tensor(obs.get("command_scale", [s["lin_vel"], s["lin_vel"], s["ang_vel"], 1, 1, 1, 1]))
+        self.history = torch.zeros(n, obs["history_length"], obs["num_slice_obs"], device=device)
+        self.command_scale = tensor(obs["command_scale"])
 
     def clear(self, idx):
         self.history[idx] = 0
@@ -39,10 +40,20 @@ class PolicyIO:
         clip = self.cfg["clip_actions"]
         self.filtered_actions.lerp_(action.clamp(-clip, clip), self.filter_alpha)
         u = self.previous_filtered if self.cfg["simulate_action_latency"] else self.filtered_actions
+        return self.motor_targets(u)
+
+    def motor_targets(self, u):
         self.applied_actions.copy_(u)
         position = self.nominal[:, self.legs] + u[:, self.legs] * self.leg_scale
         velocity = u[:, self.wheels] * self.cfg["wheel_action_scale"]
-        return position.clamp(self.low, self.high), velocity.clamp(-30.1, 30.1)
+        return position, velocity
+
+    def set_commands(self, obs, commands, rows, values):
+        values = torch.as_tensor(values, device=commands.device, dtype=commands.dtype)
+        if values.shape[-1:] != (3,):
+            raise ValueError('Expected three commands [vx, vy, yaw_rate]')
+        commands[rows] = values
+        obs[rows, layout.CURRENT_COMMANDS] = commands[rows] * self.command_scale
 
     def observe(self, ang, gravity, q, dq, commands, *, noisy=False, rows=slice(None), advance=True):
         noise = self.obs["noise"]
@@ -54,11 +65,18 @@ class PolicyIO:
             return x + torch.randn_like(x) * std + torch.empty_like(x).uniform_(-width, width)
 
         s = self.obs["obs_scales"]
-        frame = torch.cat((sensor(ang[rows], "ang_vel") * s["ang_vel"], sensor(gravity[rows], "gravity"),
-                           sensor((q[rows] - self.nominal[rows])[:, self.legs], "dof_pos") * s["dof_pos"],
-                           sensor(dq[rows], "dof_vel") * s["dof_vel"], self.filtered_actions[rows]), dim=1)
+        # Keep wheel velocities, mask unbounded angles without mutating physics buffers.
+        error = q[rows] - self.nominal[rows]
+        angle = q[rows].clone()
+        error[:, self.wheels] = 0
+        angle[:, self.wheels] = 0
+        frame = torch.cat((sensor(ang[rows], 'ang_vel') * s['ang_vel'],
+                           sensor(gravity[rows], 'gravity'), commands[rows] * self.command_scale,
+                           sensor(error, 'dof_pos') * s['dof_pos'], sensor(dq[rows], 'dof_vel') * s['dof_vel'],
+                           angle, self.filtered_actions[rows]), 1).clamp(-100, 100)
         # Concatenate before shifting. The returned tensor must not alias mutable buffers in PPO.
         frames = torch.cat((self.history[rows], frame[:, None]), dim=1)
         if advance:
             self.history[rows] = frames[:, 1:]
-        return torch.cat((frames.flatten(1), commands[rows] * self.command_scale), dim=1)
+            self.history[rows, -1, layout.COMMANDS] = 0
+        return frames.flatten(1)

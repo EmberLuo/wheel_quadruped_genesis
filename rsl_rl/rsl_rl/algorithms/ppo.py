@@ -125,6 +125,8 @@ class PPO:
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 
     def update(self):
+        self.dream_stats = None
+        dream_terms = []
         mean_value_loss = 0
         mean_surrogate_loss = 0
         if self.actor_critic.is_recurrent:
@@ -177,10 +179,15 @@ class PPO:
 
                 loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
 
+                if self.actor_critic.auxiliary is not None:
+                    auxiliary, terms = self.actor_critic.auxiliary(self.actor_critic.actor, obs_batch, critic_obs_batch)
+                    loss = loss + auxiliary
+                    dream_terms.append(terms)
+
                 # Gradient step
                 self.optimizer.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
+                nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm, error_if_nonfinite=True)
                 self.optimizer.step()
                 with torch.no_grad():
                     self.actor_critic.std.clamp_(0.05, 1.5)
@@ -191,6 +198,8 @@ class PPO:
         num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
+        if dream_terms:
+            self.dream_stats = torch.stack(dream_terms).mean(0)
         self.storage.clear()
 
         return mean_value_loss, mean_surrogate_loss

@@ -7,10 +7,10 @@ setup(name='rsl_rl',
       license="BSD-3-Clause",
       packages=find_packages(),
       description='Fast and simple RL algorithms implemented in pytorch',
-      python_requires='>=3.6',
+      python_requires='>=3.12,<3.13',
       install_requires=[
-            "torch>=1.4.0",
-            "torchvision>=0.5.0",
-            "numpy>=1.16.4"
+            "torch>=2.8",
+            "torchvision>=0.23",
+            "numpy>=1.26"
       ],
       )

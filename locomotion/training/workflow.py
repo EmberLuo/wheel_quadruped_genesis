@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Tuple
 import genesis as gs
 import torch
 
 from rsl_rl.runners import OnPolicyRunner
 
+from ..paths import DEFAULT_CONFIG
 from .cli import parse_args
 from .configuration import ConfigBundle, dump_config_bundle, load_config_bundle, load_serialized_bundle
 from .env_factory import EnvFactory
@@ -34,7 +34,7 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
             bundle.train['runner']['max_iterations'] = args.max_iterations
     else:
         bundle = load_config_bundle(
-            args.config or Path(__file__).resolve().parents[1] / 'config/wheel_legged.yaml',
+            args.config or DEFAULT_CONFIG,
             overrides=args.config_overrides,
             experiment_name=args.exp_name,
             max_iterations=args.max_iterations,
@@ -46,7 +46,7 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
     if not gs._initialized:
         gs.init(logging_level="warning", backend=gs.cpu if args.device == "cpu" else gs.gpu,
                 seed=bundle.train["seed"])
-    log_dir = setup_logging(args.exp_name, args.log_dir)
+    log_dir = setup_logging(args.exp_name or bundle.train["runner"]["experiment_name"], args.log_dir)
     print("Run directory:", log_dir, flush=True)
 
     env_factory = EnvFactory(bundle)

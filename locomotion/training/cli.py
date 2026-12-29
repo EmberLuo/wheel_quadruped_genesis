@@ -15,7 +15,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-e",
         "--exp_name",
         type=str,
-        default="wheel-quadruped-walking",
+        default=None,
         help="Experiment name used for logging and checkpoints.",
     )
     parser.add_argument(

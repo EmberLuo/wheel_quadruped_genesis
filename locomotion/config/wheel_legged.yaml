@@ -1,17 +1,18 @@
 train:
   seed: 1
   policy:
+    dream: {latent_dim: 16, kl_weight: 0.01}
     activation: elu
     actor_hidden_dims: [512, 256, 128]
     critic_hidden_dims: [512, 256, 128]
-    init_noise_std: 0.35
+    init_noise_std: 0.7
   algorithm:
     clip_param: 0.2
     desired_kl: 0.01
-    entropy_coef: 0.002
+    entropy_coef: 0.005
     gamma: 0.99
     lam: 0.95
-    learning_rate: 0.0001
+    learning_rate: 0.001
     max_grad_norm: 1.0
     num_learning_epochs: 5
     num_mini_batches: 4
@@ -23,10 +24,10 @@ train:
     algorithm_class_name: PPO
     policy_class_name: ActorCritic
     num_steps_per_env: 48
-    save_interval: 50
-    experiment_name: wheel-quadruped-walking
+    save_interval: 500
+    experiment_name: go2w_main
     resume_path: null
-    max_iterations: 10000
+    max_iterations: 20000
 environment:
   num_actions: 16
   urdf: assets/go2w_description/urdf/go2w_description.urdf
@@ -35,14 +36,14 @@ environment:
     FR_hip_joint: 0.0
     RL_hip_joint: 0.0
     RR_hip_joint: 0.0
-    FL_thigh_joint: 0.7
-    FR_thigh_joint: 0.7
-    RL_thigh_joint: 0.7
-    RR_thigh_joint: 0.7
-    FL_calf_joint: -1.4
-    FR_calf_joint: -1.4
-    RL_calf_joint: -1.4
-    RR_calf_joint: -1.4
+    FL_thigh_joint: 0.8
+    FR_thigh_joint: 0.8
+    RL_thigh_joint: 0.8
+    RR_thigh_joint: 0.8
+    FL_calf_joint: -1.5
+    FR_calf_joint: -1.5
+    RL_calf_joint: -1.5
+    RR_calf_joint: -1.5
     FL_foot_joint: 0.0
     FR_foot_joint: 0.0
     RL_foot_joint: 0.0
@@ -52,14 +53,14 @@ environment:
     FR_hip_joint: 0.0
     RL_hip_joint: 0.0
     RR_hip_joint: 0.0
-    FL_thigh_joint: 0.7
-    FR_thigh_joint: 0.7
-    RL_thigh_joint: 0.7
-    RR_thigh_joint: 0.7
-    FL_calf_joint: -1.4
-    FR_calf_joint: -1.4
-    RL_calf_joint: -1.4
-    RR_calf_joint: -1.4
+    FL_thigh_joint: 0.8
+    FR_thigh_joint: 0.8
+    RL_thigh_joint: 0.8
+    RR_thigh_joint: 0.8
+    FL_calf_joint: -1.5
+    FR_calf_joint: -1.5
+    RL_calf_joint: -1.5
+    RR_calf_joint: -1.5
     FL_foot_joint: 0.0
     FR_foot_joint: 0.0
     RL_foot_joint: 0.0
@@ -128,14 +129,16 @@ environment:
     RR_thigh_joint: 23.7
     RR_calf_joint: 35.55
     RR_foot_joint: 23.7
-  control_dt: 0.01
+  control_dt: 0.02
   substeps: 4
-  joint_kp: 60.0
-  joint_kv: 1.6
-  wheel_kv: 0.65
+  joint_kp: 50.0  # 40 allows rear calf contact at rest on this model
+  joint_kv: 1.0
+  wheel_kv: 0.5
   friction: 0.8
   ground_friction: 0.1
-  action_filter_alpha: 0.5
+  action_filter_alpha: 1.0
+  random_substep_delay: true
+  base_contact_only: true
   damping: 0.01
   armature: 0.002
   termination_if_roll_greater_than: 60
@@ -149,20 +152,21 @@ environment:
     - RL_foot
     - RR_foot
   base_init_pos:
-    urdf: [0.0, 0.0, 0.45]
+    urdf: [0.0, 0.0, 0.42]
   base_init_quat: [1.0, 0.0, 0.0, 0.0]
   episode_length_s: 20.0
-  resampling_time_s: 3.0
-  hip_action_scale: 0.1
-  joint_action_scale: 0.2
+  resampling_time_s: 10.0
+  hip_action_scale: 0.25
+  joint_action_scale: 0.25
   wheel_action_scale: 10.0
-  simulate_action_latency: true
-  clip_actions: 3.0
+  simulate_action_latency: false
+  clip_actions: 100.0
 observations:
-  num_obs: 507
-  num_slice_obs: 50
-  history_length: 9
-  command_scale: [5.0, 2.0, 3.0, 0.5, 0.5, 0.5, 0.5]
+  privileged_dim: 315
+  num_obs: 438
+  num_slice_obs: 73
+  history_length: 5
+  command_scale: [2.0, 2.0, 0.25]
   obs_scales:
     lin_vel: 2.0
     ang_vel: 0.25
@@ -170,42 +174,44 @@ observations:
     dof_vel: 0.05
   noise:
     use: true
-    ang_vel: [0.01, 0.01]
-    dof_pos: [0.01, 0.01]
-    dof_vel: [0.01, 0.01]
-    gravity: [0.01, 0.01]
+    ang_vel: [0., 0.2]
+    dof_pos: [0., 0.01]
+    dof_vel: [0., 1.5]
+    gravity: [0., 0.05]
+    height: 0.1
 reward:
-  # Rates per second, multiplied by control_dt. Failure is a single event.
-  failure_cost: 1.0
+  failure_cost: 0.0
+  only_positive: true
   weights:
-    tracking_lin_x_vel: 3.6
-    tracking_lin_y_vel: 0.32
-    tracking_ang_vel: 3.0
-    rolling: 0.4
-    thigh_angle: 0.32
-    leg_posture: 0.75
-    projected_gravity: 0.45
-    ang_vel_xy: 0.18
-    lin_vel_z: 0.27
-    joint_action_rate: -0.12
-    wheel_action_rate: -0.06
-    mechanical_power_w: -0.001
-    survive: 2.0
+    tracking_planar: 1.5
+    tracking_ang_vel: 0.75
+    vertical_speed: -1.0
+    angular_xy: -0.05
+    leg_acc: -1.0e-7
+    leg_vel: -1.0e-7
+    wheel_acc: -1.0e-7
+    collision: -1.0
+    hip_pos: -0.5
+    body_tilt: -0.5
+    body_height: -10.0
+    torques: -0.0005
+    stumble: -0.1
+    joint_action_rate: -0.01
+    wheel_action_rate: -0.01
+    stationary: -0.5
+    joint_error: -0.05
 commands:
-  num_commands: 7
+  num_commands: 3
   base_range: 0.8
-  lin_vel_x_range: [-0.6, 0.6]
-  lin_vel_y_range: [-0.1, 0.1]
+  lin_vel_x_range: [-1.0, 1.0]
+  lin_vel_y_range: [-0.6, 0.6]
   ang_vel_range: [-1.0, 1.0]
-  leg_length_range: [0.65, 0.75]
 curriculum:
   enabled: true
-  curriculum_lin_vel_step: 0.05
-  curriculum_ang_vel_step: 0.05
-  curriculum_lin_vel_min_range: 0.2
-  curriculum_ang_vel_min_range: 0.6
-  lin_vel_err_range: [0.2, 0.4]
-  ang_vel_err_range: [0.2, 0.4]
+  max_init_level: 5
+  max_speed: 1.5
+  speed_step: 0.2
+  tracking_threshold: 0.8
 domain_randomization:
   enabled: true
   friction_ratio_range: [0.7, 1.3]
@@ -213,14 +219,20 @@ domain_randomization:
   random_other_mass_shift_range: [-0.04, 0.04]
   random_base_com_shift: 0.0125  # absolute per-axis bound (m)
   random_other_com_shift: 0.005
-  random_KP: [0.8, 1.2]
-  random_KV: [0.8, 1.2]
+  random_KP: [0.9, 1.1]
+  random_KV: [0.9, 1.1]
   encoder_offset_rad: [-0.03, 0.03]
   damping_range: [0.8, 1.2]
   dof_armature_range: [0.0017, 0.0025]
 terrain:
   terrain: true
-  fraction: 0.25
+  fraction: 0.35  # legacy PNG only when no grid is configured
+  stairs:
+    weights: [0.25, 0.25, 0.25, 0.25]  # rough, flat, mountain, pit
+    seed: 1
+    rises: [0.03, 0.06, 0.09, 0.12, 0.15, 0.18]
+    count: 5
+    tread: 0.31
   train: agent_train_gym
   eval: agent_eval_gym
   eval_xy: [4.0, 5.0]
