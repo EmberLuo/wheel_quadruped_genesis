@@ -29,7 +29,6 @@
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 import torch
-import numpy as np
 
 from rsl_rl.utils import split_and_pad_trajectories
 
@@ -144,39 +143,20 @@ class RolloutStorage:
         trajectory_lengths = (done_indices[1:] - done_indices[:-1])
         return trajectory_lengths.float().mean(), self.rewards.mean()
 
-    def mini_batch_generator(self, num_mini_batches, num_epochs=8):
+    def mini_batch_generator(self, num_mini_batches, num_epochs=8, *, with_indices=False):
         batch_size = self.num_envs * self.num_transitions_per_env
         if not 1 <= num_mini_batches <= batch_size:
             raise ValueError('Invalid mini-batch count')
 
-        observations = self.observations.flatten(0, 1)
-        if self.privileged_observations is not None:
-            critic_observations = self.privileged_observations.flatten(0, 1)
-        else:
-            critic_observations = observations
-
-        actions = self.actions.flatten(0, 1)
-        values = self.values.flatten(0, 1)
-        returns = self.returns.flatten(0, 1)
-        old_actions_log_prob = self.actions_log_prob.flatten(0, 1)
-        advantages = self.advantages.flatten(0, 1)
-        old_mu = self.mu.flatten(0, 1)
-        old_sigma = self.sigma.flatten(0, 1)
-
+        critic_obs = self.privileged_observations if self.privileged_observations is not None else self.observations
+        fields = (self.observations, critic_obs, self.actions, self.values, self.advantages,
+                  self.returns, self.actions_log_prob, self.mu, self.sigma)
+        flat = [field.flatten(0, 1) for field in fields]
         for _ in range(num_epochs):
             indices = torch.randperm(batch_size, device=self.device)
             for batch_idx in indices.tensor_split(num_mini_batches):
-                obs_batch = observations[batch_idx]
-                critic_observations_batch = critic_observations[batch_idx]
-                actions_batch = actions[batch_idx]
-                target_values_batch = values[batch_idx]
-                returns_batch = returns[batch_idx]
-                old_actions_log_prob_batch = old_actions_log_prob[batch_idx]
-                advantages_batch = advantages[batch_idx]
-                old_mu_batch = old_mu[batch_idx]
-                old_sigma_batch = old_sigma[batch_idx]
-                yield obs_batch, critic_observations_batch, actions_batch, target_values_batch, advantages_batch, returns_batch, \
-                       old_actions_log_prob_batch, old_mu_batch, old_sigma_batch, (None, None), None
+                batch = tuple(field[batch_idx] for field in flat) + ((None, None), None)
+                yield (*batch, batch_idx) if with_indices else batch
 
     # for RNNs only
     def reccurent_mini_batch_generator(self, num_mini_batches, num_epochs=8):
@@ -213,19 +193,18 @@ class RolloutStorage:
                 values_batch = self.values[:, start:stop]
                 old_actions_log_prob_batch = self.actions_log_prob[:, start:stop]
 
-                # reshape to [num_envs, time, num layers, hidden dim] (original shape: [time, num_layers, num_envs, hidden_dim])
-                # then take only time steps after dones (flattens num envs and time dimensions),
-                # take a batch of trajectories and finally reshape back to [num_layers, batch, hidden_dim]
-                last_was_done = last_was_done.permute(1, 0)
-                hid_a_batch = [ saved_hidden_states.permute(2, 0, 1, 3)[last_was_done][first_traj:last_traj].transpose(1, 0).contiguous()
-                                for saved_hidden_states in self.saved_hidden_states_a ] 
-                hid_c_batch = [ saved_hidden_states.permute(2, 0, 1, 3)[last_was_done][first_traj:last_traj].transpose(1, 0).contiguous()
-                                for saved_hidden_states in self.saved_hidden_states_c ]
-                # remove the tuple for GRU
-                hid_a_batch = hid_a_batch[0] if len(hid_a_batch)==1 else hid_a_batch
-                hid_c_batch = hid_c_batch[0] if len(hid_c_batch)==1 else hid_a_batch
+                # One initial state per trajectory. Keep actor and critic memories separate.
+                starts = last_was_done.transpose(0, 1)
+                hid_a_batch = self._initial_states(self.saved_hidden_states_a, starts, first_traj, last_traj)
+                hid_c_batch = self._initial_states(self.saved_hidden_states_c, starts, first_traj, last_traj)
 
                 yield obs_batch, critic_obs_batch, actions_batch, values_batch, advantages_batch, returns_batch, \
                        old_actions_log_prob_batch, old_mu_batch, old_sigma_batch, (hid_a_batch, hid_c_batch), masks_batch
                 
                 first_traj = last_traj
+
+    @staticmethod
+    def _initial_states(saved, starts, first, last):
+        # [time, layers, env, features] -> [layers, trajectories, features]
+        states = [s.permute(2, 0, 1, 3)[starts][first:last].transpose(0, 1).contiguous() for s in saved]
+        return states[0] if len(states) == 1 else states

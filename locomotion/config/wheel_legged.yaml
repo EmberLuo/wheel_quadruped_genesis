@@ -1,12 +1,29 @@
 train:
   seed: 1
+  amp:
+    enabled: false
+    expert_source: physical_go2w_v1
+    dataset_path: assets/amp/go2w_physical_50hz.npz
+    reward_coef: 0.25
+    rough_weight: 0.5
+    route_weight: 0.25
+    grad_penalty_coef: 5.0
+    disc_lr: 0.0001
+    num_disc_updates: 4
+    batch_size: 2048
+    buffer_size: 200000
+    hidden_dims: [256, 256]
+    symmetry_aug: true
   policy:
-    dream: {latent_dim: 16, kl_weight: 0.01}
+    dream: {latent_dim: 16, kl_weight: 0.01, predict_next: true}
     activation: elu
     actor_hidden_dims: [512, 256, 128]
     critic_hidden_dims: [512, 256, 128]
-    init_noise_std: 0.7
+    init_noise_std: 0.5
   algorithm:
+    adaboot: true
+    symmetry_aug: true
+    symmetry_loss_coef: 0.05
     clip_param: 0.2
     desired_kl: 0.01
     entropy_coef: 0.005
@@ -20,7 +37,6 @@ train:
     use_clipped_value_loss: true
     value_loss_coef: 0.5
   runner:
-    runner_class_name: OnPolicyRunner
     algorithm_class_name: PPO
     policy_class_name: ActorCritic
     num_steps_per_env: 48
@@ -99,19 +115,6 @@ environment:
     RR_thigh_joint: joint
     RR_calf_joint: joint
     RR_foot_joint: wheel
-  dof_limit:
-    FL_hip_joint: [-1.0472, 1.0472]
-    FL_thigh_joint: [-1.5708, 3.4907]
-    FL_calf_joint: [-2.7227, -0.83776]
-    FR_hip_joint: [-1.0472, 1.0472]
-    FR_thigh_joint: [-1.5708, 3.4907]
-    FR_calf_joint: [-2.7227, -0.83776]
-    RL_hip_joint: [-1.0472, 1.0472]
-    RL_thigh_joint: [-0.5236, 4.5379]
-    RL_calf_joint: [-2.7227, -0.83776]
-    RR_hip_joint: [-1.0472, 1.0472]
-    RR_thigh_joint: [-0.5236, 4.5379]
-    RR_calf_joint: [-2.7227, -0.83776]
   safe_force:
     FL_hip_joint: 23.7
     FL_thigh_joint: 23.7
@@ -178,9 +181,10 @@ observations:
     dof_pos: [0., 0.01]
     dof_vel: [0., 1.5]
     gravity: [0., 0.05]
-    height: 0.1
+    height: 0.0
 reward:
   failure_cost: 0.0
+  swing_height_m: 0.045
   only_positive: true
   weights:
     tracking_planar: 1.5
@@ -188,19 +192,27 @@ reward:
     vertical_speed: -1.0
     angular_xy: -0.05
     leg_acc: -1.0e-7
-    leg_vel: -1.0e-7
+    swing_deficit: -0.5
     wheel_acc: -1.0e-7
     collision: -1.0
-    hip_pos: -0.5
+    lateral_slip: -0.6
     body_tilt: -0.5
-    body_height: -10.0
+    body_height: -3.0
     torques: -0.0005
     stumble: -0.1
     joint_action_rate: -0.01
     wheel_action_rate: -0.01
     stationary: -0.5
-    joint_error: -0.05
+    gait_lateral_prior: 0.0
+    gait_duty_imbalance: 0.0
+    standstill_brake: -0.8
+    mechanical_power_w: -0.0004
 commands:
+  spin_fraction: 0.15
+  standstill_fraction: 0.08
+  spin_to_stop_prob: 0.5
+  lateral_fraction: 0.25
+  lateral_speeds: [0.12, 0.18, 0.24, 0.36, 0.48]
   num_commands: 3
   base_range: 0.8
   lin_vel_x_range: [-1.0, 1.0]
@@ -208,7 +220,7 @@ commands:
   ang_vel_range: [-1.0, 1.0]
 curriculum:
   enabled: true
-  max_init_level: 5
+  max_init_level: 2
   max_speed: 1.5
   speed_step: 0.2
   tracking_threshold: 0.8
@@ -228,11 +240,26 @@ terrain:
   terrain: true
   fraction: 0.35  # legacy PNG only when no grid is configured
   stairs:
-    weights: [0.25, 0.25, 0.25, 0.25]  # rough, flat, mountain, pit
+    # Split uphill/downhill between ring and straight courses.
+    # rough, flat, mountain, pit, slope, blocks, step, up, down, stairs
+    weights: [0.15, 0.10, 0.05, 0.05, 0.10, 0.15, 0.10, 0.10, 0.10, 0.10]
     seed: 1
-    rises: [0.03, 0.06, 0.09, 0.12, 0.15, 0.18]
-    count: 5
-    tread: 0.31
+    rises: [0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.12, 0.15, 0.18]
+    review_fraction: 0.25
+    explore_fraction: 0.15
+    open_loop_fraction: 0.60  # fraction of straight routes with zero yaw command
+    # Forward, reverse, lateral, mixed. On routes mixed means an angled approach.
+    command_mix:
+      rough:    [0.50, 0.10, 0.20, 0.20]
+      flat:     [0.30, 0.15, 0.35, 0.20]
+      mountain: [0.60, 0.10, 0.15, 0.15]
+      pit:      [0.60, 0.10, 0.15, 0.15]
+      slope:    [0.60, 0.15, 0.10, 0.15]
+      blocks:   [0.60, 0.10, 0.15, 0.15]
+      step:     [0.80, 0.00, 0.00, 0.20]
+      up:       [0.90, 0.00, 0.00, 0.10]
+      down:     [0.90, 0.00, 0.00, 0.10]
+      stairs:   [0.90, 0.00, 0.00, 0.10]
   train: agent_train_gym
   eval: agent_eval_gym
   eval_xy: [4.0, 5.0]

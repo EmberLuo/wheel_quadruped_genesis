@@ -28,91 +28,52 @@
 #
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
-import numpy as np
-
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.distributions import Normal
-from torch.nn.modules import rnn
+
+
+def _mlp(inputs, hidden, outputs, activation):
+    layers = []
+    for width in hidden:
+        layers.extend((nn.Linear(inputs, width), activation))
+        inputs = width
+    layers.append(nn.Linear(inputs, outputs))
+    return nn.Sequential(*layers)
+
 
 class ActorCritic(nn.Module):
     is_recurrent = False
-    def __init__(self,  num_actor_obs,
-                        num_critic_obs,
-                        num_actions,
-                        actor_hidden_dims=[256, 256, 256],
-                        critic_hidden_dims=[256, 256, 256],
-                        activation='elu',
-                        init_noise_std=1.0, dream=None,
-                        **kwargs):
+
+    def __init__(self, num_actor_obs, num_critic_obs, num_actions,
+                 actor_hidden_dims=(256, 256, 256), critic_hidden_dims=(256, 256, 256),
+                 activation='elu', init_noise_std=1.0, dream=None, **kwargs):
+        super().__init__()
         if kwargs:
-            print("ActorCritic.__init__ got unexpected arguments, which will be ignored: " + str([key for key in kwargs.keys()]))
-        super(ActorCritic, self).__init__()
-
+            print(f"ActorCritic ignoring unexpected arguments: {list(kwargs)}")
         activation = get_activation(activation)
-
-        mlp_input_dim_a = num_actor_obs
+        policy_inputs = num_actor_obs
         if dream is not None:
             from .dream import DreamActor, DreamLoss, FRAME, OBS_DIM
             if num_actor_obs != OBS_DIM:
                 raise ValueError(f'Dream expects {OBS_DIM} inputs, got {num_actor_obs}')
-            mlp_input_dim_a = FRAME + 3 + dream["latent_dim"]
-        mlp_input_dim_c = num_critic_obs
+            policy_inputs = FRAME + 3 + dream['latent_dim']
 
-        # Policy
-        actor_layers = []
-        actor_layers.append(nn.Linear(mlp_input_dim_a, actor_hidden_dims[0]))
-        actor_layers.append(activation)
-        for l in range(len(actor_hidden_dims)):
-            if l == len(actor_hidden_dims) - 1:
-                actor_layers.append(nn.Linear(actor_hidden_dims[l], num_actions))
-            else:
-                actor_layers.append(nn.Linear(actor_hidden_dims[l], actor_hidden_dims[l + 1]))
-                actor_layers.append(activation)
-        self.actor = nn.Sequential(*actor_layers)
+        self.actor = _mlp(policy_inputs, actor_hidden_dims, num_actions, activation)
         self.auxiliary = None
         if dream is not None:
-            self.actor = DreamActor(self.actor, dream['latent_dim'])
-            self.auxiliary = DreamLoss(**dream)
-
-        # Value function
-        critic_layers = []
-        critic_layers.append(nn.Linear(mlp_input_dim_c, critic_hidden_dims[0]))
-        critic_layers.append(activation)
-        for l in range(len(critic_hidden_dims)):
-            if l == len(critic_hidden_dims) - 1:
-                critic_layers.append(nn.Linear(critic_hidden_dims[l], 1))
-            else:
-                critic_layers.append(nn.Linear(critic_hidden_dims[l], critic_hidden_dims[l + 1]))
-                critic_layers.append(activation)
-        self.critic = nn.Sequential(*critic_layers)
-
-        print(f"Actor MLP: {self.actor}")
-        print(f"Critic MLP: {self.critic}")
-
-        # Action noise
+            self.actor = DreamActor(self.actor, dream['latent_dim'], dream.get('predict_next', False))
+            self.auxiliary = DreamLoss(dream['latent_dim'], dream['kl_weight'])
+        self.critic = _mlp(num_critic_obs, critic_hidden_dims, 1, activation)
         self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
         self.distribution = None
-        # disable args validation for speedup
-
-        
-        # seems that we get better performance without init
-        # self.init_memory_weights(self.memory_a, 0.001, 0.)
-        # self.init_memory_weights(self.memory_c, 0.001, 0.)
-
-    @staticmethod
-    # not used at the moment
-    def init_weights(sequential, scales):
-        [torch.nn.init.orthogonal_(module.weight, gain=scales[idx]) for idx, module in
-         enumerate(mod for mod in sequential if isinstance(mod, nn.Linear))]
-
 
     def reset(self, dones=None):
         pass
 
     def forward(self):
         raise NotImplementedError
-    
+
     @property
     def action_mean(self):
         return self.distribution.mean
@@ -120,46 +81,37 @@ class ActorCritic(nn.Module):
     @property
     def action_std(self):
         return self.distribution.stddev
-    
+
     @property
     def entropy(self):
         return self.distribution.entropy().sum(dim=-1)
 
-    def update_distribution(self, observations):
-        mean = self.actor(observations)
+    def update_distribution(self, observations, velocity_source=None):
+        if velocity_source is None:
+            mean = self.actor(observations)
+        else:
+            mean = self.actor.with_bootstrap(observations, *velocity_source)
         self.distribution = Normal(mean, self.std.expand_as(mean), validate_args=False)
 
-
     def act(self, observations, **kwargs):
-        self.update_distribution(observations)
+        self.update_distribution(observations, kwargs.get('velocity_source'))
         return self.distribution.sample()
-    
+
     def get_actions_log_prob(self, actions):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     def act_inference(self, observations):
-        actions_mean = self.actor(observations)
-        return actions_mean
+        return self.actor(observations)
 
     def evaluate(self, critic_observations, **kwargs):
-        value = self.critic(critic_observations)
-        return value
+        return self.critic(critic_observations)
+
 
 def get_activation(act_name):
-    if act_name == "elu":
-        return nn.ELU()
-    elif act_name == "selu":
-        return nn.SELU()
-    elif act_name == "relu":
-        return nn.ReLU()
-    elif act_name == "crelu":
-        return nn.ReLU()
-    elif act_name == "lrelu":
-        return nn.LeakyReLU()
-    elif act_name == "tanh":
-        return nn.Tanh()
-    elif act_name == "sigmoid":
-        return nn.Sigmoid()
-    else:
-        print("invalid activation function!")
-        return None
+    activations = {
+        'elu': nn.ELU, 'selu': nn.SELU, 'relu': nn.ReLU, 'crelu': nn.ReLU,
+        'lrelu': nn.LeakyReLU, 'tanh': nn.Tanh, 'sigmoid': nn.Sigmoid,
+    }
+    if act_name not in activations:
+        raise ValueError(f'Unknown activation: {act_name}')
+    return activations[act_name]()

@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
 
 import yaml
+import torch
 
 from rsl_rl.modules import dream as layout
+from rsl_rl.modules.symmetry import CANONICAL_JOINTS, mirror_action
 
 from ..config import load_config as load_yaml_config
 
@@ -62,7 +64,7 @@ class ConfigBundle:
                 raise TypeError(f'{name} must be a mapping')
         return cls(**{name: deepcopy(payload[name]) for name in names})
 
-    def validate(self):
+    def validate(self, *, snapshot=False):
         """Check training and saved configurations before allocating a scene."""
         env, obs = self.environment, self.observations
         runner, algorithm = self.train['runner'], self.train['algorithm']
@@ -94,10 +96,61 @@ class ConfigBundle:
             bounds = self.commands[key]
             if len(bounds) != 2 or not all(map(math.isfinite, bounds)) or bounds[0] > bounds[1]:
                 raise ValueError(f'Invalid commands.{key}')
+        fraction = self.commands.get('lateral_fraction', 0.)
+        speeds = self.commands.get('lateral_speeds', [])
+        lo, hi = self.commands['lin_vel_y_range']
+        valid_speeds = (bool(speeds) and all(0 < v <= min(-lo, hi) for v in speeds)
+                        and all(a < b for a, b in zip(speeds, speeds[1:])))
+        if not 0 <= fraction <= 1 or (fraction and not valid_speeds):
+            raise ValueError('Invalid lateral_fraction or lateral_speeds for configured vy range')
+        spin, stop, brake = (self.commands.get(k, 0.) for k in
+                             ('spin_fraction', 'standstill_fraction', 'spin_to_stop_prob'))
+        if (any(type(p) not in (int, float) or not 0 <= p <= 1 for p in (spin, stop, brake))
+                or spin + stop >= 1 or spin + stop + fraction > 1
+                or (spin and min(-self.commands['ang_vel_range'][0], self.commands['ang_vel_range'][1]) < .25)):
+            raise ValueError('Invalid spin, standstill or spin-to-stop command settings')
+        if not isinstance(algorithm.get('adaboot', False), bool):
+            raise ValueError('Expected boolean adaboot')
+        augment = algorithm.get('symmetry_aug', False)
+        coef = algorithm.get('symmetry_loss_coef', 0.)
+        if type(augment) is not bool or type(coef) not in (int, float) or not math.isfinite(coef) or coef < 0:
+            raise ValueError('Expected boolean symmetry_aug and finite nonnegative symmetry_loss_coef')
+        if augment or coef > 0:
+            if tuple(names) != CANONICAL_JOINTS:
+                raise ValueError('Go2W symmetry requires FL, FR, RL, RR in hip, thigh, calf, foot order')
+            nominal = torch.tensor([env['default_joint_angles'][name] for name in names], dtype=torch.float32)
+            if not torch.equal(nominal, mirror_action(nominal)):
+                raise ValueError('Go2W symmetry requires mirrored default joint angles')
+        amp = self.train.get('amp')
+        if amp is not None:
+            if not isinstance(amp, dict) or type(amp.get('enabled')) is not bool:
+                raise ValueError('Expected train.amp.enabled boolean')
+            if amp['enabled'] and not snapshot:
+                from ..amp.dataset import PhysicalAMPDataset
+                if (amp.get('expert_source') != PhysicalAMPDataset.source
+                        or not isinstance(amp.get('dataset_path'), str) or not amp['dataset_path'].strip()
+                        or tuple(names) != CANONICAL_JOINTS or env['control_dt'] != .02
+                        or env['foot_link'] != ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
+                        or type(amp.get('symmetry_aug')) is not bool):
+                    raise ValueError('Expected canonical Go2W AMP reference and 50 Hz control')
+                for key in ('reward_coef', 'rough_weight', 'route_weight', 'grad_penalty_coef', 'disc_lr'):
+                    v = amp.get(key)
+                    if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                        raise ValueError(f'Invalid AMP {key}')
+                if max(amp['rough_weight'], amp['route_weight']) > 1 or not amp['disc_lr']:
+                    raise ValueError('Invalid AMP route weight or learning rate')
+                dims = amp.get('hidden_dims')
+                if (not isinstance(dims, list) or len(dims) != 2 or
+                        any(type(n) is not int or n <= 0 for n in dims + [amp.get('num_disc_updates'),
+                            amp.get('batch_size'), amp.get('buffer_size')]) or
+                        not 32 <= amp['batch_size'] <= amp['buffer_size']):
+                    raise ValueError('Invalid AMP network or update sizes')
         validate_observations(obs)
         dream = self.train['policy'].get('dream')
         if dream is None:
             raise ValueError('Go2W requires a Dream policy')
+        if not isinstance(dream.get('predict_next', False), bool):
+            raise ValueError('Expected boolean dream.predict_next')
         if dream['latent_dim'] < 1 or dream['kl_weight'] < 0:
             raise ValueError('Invalid Dream latent size or KL weight')
         c = self.curriculum
@@ -108,14 +161,38 @@ class ConfigBundle:
         if env.get('random_substep_delay') and env['simulate_action_latency']:
             raise ValueError('Choose either random substep delay or whole-step delay')
         stairs = self.terrain.get('stairs')
-        if stairs:
-            w, rises = stairs['weights'], stairs['rises']
-            if (len(w) != 4 or not all(math.isfinite(x) and x >= 0 for x in w) or not sum(w)
-                    or not rises or not all(0 < h <= .3 for h in rises)
-                    or any(a >= b for a,b in zip(rises, rises[1:]))
-                    or type(stairs['count']) is not int or stairs['count'] < 1
-                    or not .1 <= stairs['tread'] <= 1 or self.terrain['vertical_scale'] <= 0):
-                raise ValueError('Invalid rough terrain curriculum')
+        if stairs and (not snapshot or 'command_mix' in stairs):
+            _validate_grid(self.terrain, c['max_init_level'], valid_speeds)
+
+
+def _validate_grid(terrain, max_init_level, valid_speeds):
+    """Check the physical grid and the command distribution for every family."""
+    from ..terrain import ROUTE_START, TRAINING_FAMILIES, training_grid_resolution
+
+    stairs = terrain['stairs']
+    training_grid_resolution(terrain['horizontal_scale'], terrain['vertical_scale'])
+    w, rises = stairs['weights'], stairs['rises']
+    if (len(w) != len(TRAINING_FAMILIES) or not all(math.isfinite(x) and x >= 0 for x in w)
+            or not math.isclose(sum(w), 1.) or len(rises) != 12
+            or not all(0 < h <= .3 for h in rises)
+            or any(a >= b for a, b in zip(rises, rises[1:]))
+            or max_init_level >= len(rises)
+            or type(stairs['seed']) is not int or stairs['seed'] < 0):
+        raise ValueError('Invalid rough terrain curriculum')
+    review, explore = stairs['review_fraction'], stairs['explore_fraction']
+    if not (0 <= review < 1 and 0 <= explore < 1 - review):
+        raise ValueError('Review and exploration must leave room for the current level')
+    open_loop = stairs.get('open_loop_fraction', 0.)
+    if type(open_loop) not in (int, float) or not math.isfinite(open_loop) or not 0 <= open_loop <= 1:
+        raise ValueError('open_loop_fraction must be in [0, 1]')
+    mix = stairs['command_mix']
+    if set(mix) != set(TRAINING_FAMILIES):
+        raise ValueError('Expected one command mix per terrain family')
+    for i, family in enumerate(TRAINING_FAMILIES):
+        row = mix[family]
+        if (len(row) != 4 or not all(0 <= p <= 1 for p in row) or not math.isclose(sum(row), 1.)
+                or (i >= ROUTE_START and (row[1] or row[2])) or (row[2] and not valid_speeds)):
+            raise ValueError(f'Invalid command mix for {family}')
 
 
 def validate_observations(obs):
@@ -182,10 +259,7 @@ def load_config_bundle(
     for dotted_key, value in _parse_overrides(overrides).items():
         _apply_override(raw_cfg, dotted_key, value)
 
-    train_cfg = bundle.train
-    train_cfg.setdefault("init_member_classes", {})
-    train_cfg.setdefault("runner_class_name", "OnPolicyRunner")
-    runner_cfg = train_cfg.setdefault("runner", {})
+    runner_cfg = bundle.train["runner"]
     if experiment_name is not None:
         runner_cfg["experiment_name"] = experiment_name
     if max_iterations is not None:
@@ -216,7 +290,8 @@ def load_serialized_bundle(cfg_path: str | Path) -> ConfigBundle:
     with path.open("rb") as handle:
         payload = pickle.load(handle)
     bundle = ConfigBundle.from_dict(payload)
-    bundle.validate()
+    # Earlier policy snapshots do not need a training grid to run evaluation.
+    bundle.validate(snapshot=True)
     return bundle
 
 

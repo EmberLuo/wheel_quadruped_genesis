@@ -38,11 +38,13 @@ class MuJoCoEnv:
         self.model_xml = robot_xml(cfg, ground=True, terrain=hfield, stairs=course)
         m = self.model = mj.MjModel.from_xml_string(self.model_xml)
         if hfield is not None:
-            # MuJoCo stores the x index inside each y row, normalized to [0,1].
-            m.hfield_data[:] = field.T.ravel() / 255.
+            # The terrain geom is rotated +90 degrees about z. Its local
+            # columns point along world +y, and its rows along world -x.
+            m.hfield_data[:] = field[::-1, :].ravel() / 255.
         m.opt.timestep = self.dt / self.substeps
         wheels = {m.body(name).id for name in cfg["foot_link"]}
         self.forbidden = np.array([b != 0 and b not in wheels for b in range(m.nbody)])
+        self.base_id = m.body('base').id
         self.data = mj.MjData(m)
         names = cfg["joint_names"]
         self.qidx = np.array([m.joint(name).qposadr[0] for name in names])
@@ -100,26 +102,29 @@ class MuJoCoEnv:
         d, c = self.data, self.cfg
         pos, vel = self.io.targets(actions)
         q, v = pos[0].numpy(), vel[0].numpy()
-        self.body_contact = False
+        # Sum simultaneous contacts on each link before taking the peak over
+        # time. Opposite forces from different substeps must never cancel.
+        peak = np.zeros(self.model.nbody)
+        forces = np.zeros((self.model.nbody, 3))
+        wrench = np.empty(6)
         for _ in range(self.substeps):
             d.qfrc_applied[self.vidx] = self.motor_torque(d.qpos, d.qvel, q, v)
             mj.mj_step(self.model, d)
+            forces.fill(0.)
+            for i, contact in enumerate(d.contact):
+                a, b = self.model.geom_bodyid[contact.geom]
+                if self.forbidden[a] or self.forbidden[b]:
+                    mj.mj_contactForce(self.model, d, i, wrench)
+                    world = contact.frame.reshape(3, 3).T @ wrench[:3]
+                    forces[a] -= world
+                    forces[b] += world
+            np.maximum(peak, np.linalg.norm(forces, axis=1), out=peak)
         self.age += 1
-        # Sum the last substep's world contact forces per non-wheel body, like Genesis.
-        forces = np.zeros((self.model.nbody, 3))
-        wrench = np.empty(6)
-        for i, contact in enumerate(d.contact):
-            a, b = self.model.geom_bodyid[contact.geom]
-            if self.forbidden[a] or self.forbidden[b]:
-                mj.mj_contactForce(self.model, d, i, wrench)
-                world = contact.frame.reshape(3, 3).T @ wrench[:3]
-                forces[a] -= world
-                forces[b] += world
-        peak = np.linalg.norm(forces[self.forbidden], axis=1).max()
-        self.body_contact = bool(peak > c.get('contact_threshold_n', 1.))
+        force = peak[self.forbidden].max()
+        self.body_contact = bool(force > c.get('contact_threshold_n', 1.))
         if c.get('base_contact_only'):
-            peak = np.linalg.norm(forces[self.model.body('base').id])
-        self.failure = bool(failed(c, self.dt, self.age, self._row(d.qpos[3:7]), float(peak)))
+            force = peak[self.base_id]
+        self.failure = bool(failed(c, self.dt, self.age, self._row(d.qpos[3:7]), float(force)))
         if d.warning.number.any():
             raise FloatingPointError(f"MuJoCo warning counters: {d.warning.number}")
         self._observe()

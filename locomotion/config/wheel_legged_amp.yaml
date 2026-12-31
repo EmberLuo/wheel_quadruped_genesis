@@ -1,0 +1,6 @@
+base: wheel_legged.yaml
+train:
+  amp:
+    enabled: true
+  runner:
+    experiment_name: go2w_amp

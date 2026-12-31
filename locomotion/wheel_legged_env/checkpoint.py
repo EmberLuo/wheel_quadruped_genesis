@@ -3,9 +3,19 @@ import io
 import torch
 
 
-ENV_BUFFERS = ('obs_buf', 'episode_length_buf', 'episode_lengths', 'terrain_buf', 'commands',
-               'command_ranges', 'heading', 'travel_budget', 'speed_stats', 'speed_clock', 'stair_level', 'on_stairs', 'tile_type')
+GAIT_BUFFERS = ('last_loaded', 'foot_air_time', 'foot_contact_time', 'foot_air_ema', 'swing_peak_gap', 'swing_start_y')
+ENV_BUFFERS = ('obs_buf', 'episode_length_buf', 'episode_lengths', 'commands',
+               'command_ranges', 'heading', 'direct_yaw', 'travel_budget', 'speed_stats', 'speed_clock')
+OPTIONAL_BUFFERS = GAIT_BUFFERS + ('direct_yaw',)
+GRID_BUFFERS = ('tile_type', 'stair_level', 'frontier', 'route_limit', 'braking', 'stop_ticks', 'had_contact',
+                'route_variant', 'route_open_loop', 'route_progress_x', 'stall_ticks')
 IO_BUFFERS = ('history', 'filtered_actions', 'previous_filtered', 'applied_actions', 'nominal')
+
+
+def _env_buffers(env):
+    # Only PNG terrain resamples the terrain mask on reset. Fixed grid masks are derived.
+    lateral = ('lateral_bins', 'lateral_stats') if env.command_manager.has_lateral else ()
+    return ENV_BUFFERS + GAIT_BUFFERS + lateral + (GRID_BUFFERS if env.grid else ('terrain_buf',))
 
 
 def capture(env):
@@ -22,7 +32,7 @@ def capture(env):
         'stale': sim.solvers_is_input_stale,
         'solvers': {name: {k: torch.as_tensor(v) for k, v in solver.arrays.items()}
                     for name, solver in sim.solvers.items()},
-        'env': {k: getattr(env, k).clone() for k in ENV_BUFFERS},
+        'env': {k: getattr(env, k).clone() for k in _env_buffers(env)},
         'io': {k: getattr(env.io, k).clone() for k in IO_BUFFERS},
         'sums': {k: v.clone() for k, v in env.episode_sums.items()},
     }
@@ -33,6 +43,9 @@ def restore(env, state):
     sim = scene.sim
     if scene.digest != state['digest'] or sim.steps.shape != state['steps'].shape:
         raise ValueError('Scene or batch changed. Use --warm-start to transfer only policy and optimizer.')
+    # The scene digest checks the geometry, but cannot detect changed assignment weights.
+    if env.grid and not torch.equal(env.tile_type, state['env']['tile_type'].to(env.device)):
+        raise ValueError('Terrain assignment changed. Use --warm-start to start new episodes.')
     sim.steps.copy_(state['steps'])
     sim.solvers_is_modified = state['modified']
     sim.solvers_is_input_stale = state['stale']
@@ -52,8 +65,10 @@ def restore(env, state):
         if env.num_privileged_obs:
             raise ValueError('Missing saved critic contacts. Use --warm-start.')
         env.contact_force = torch.zeros_like(contacts)
-    for key in ENV_BUFFERS:
-        if key in ('stair_level', 'on_stairs', 'tile_type') and key not in state['env'] and not env.grid:
+    for key in _env_buffers(env):
+        if key in OPTIONAL_BUFFERS and key not in state['env']:
+            if key == 'direct_yaw':
+                env.direct_yaw.zero_()
             continue
         getattr(env, key).copy_(state['env'][key])
     for key in IO_BUFFERS:

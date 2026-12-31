@@ -1,97 +1,126 @@
-"""Eight-metre square tiles. Rows are terrain families, columns are difficulty."""
-import cv2
-import numpy as np
+"""Terrain assignment, curriculum and evaluation of training episodes."""
+import math
+
 import torch
 
+from ..terrain import ROUTE_START
+from .geometry import TrainingGeometry
 
-class RoughGrid:
-    ROUGH, FLAT, MOUNTAIN, PIT = range(4)
-    size = 8.
-    platform = 1.5  # half-width of the centre spawn area
 
-    def __init__(self, cfg, device):
-        self.cfg = cfg
-        self.rises = torch.tensor(cfg['rises'], device=device)
-        self.count, self.tread = cfg['count'], cfg['tread']
-        self.outer = self.platform + (self.count - 1) * self.tread
-        self.finish = self.outer + .6
-        if self.finish > self.size / 2 - .5:
-            raise ValueError('Stair flight leaves insufficient braking space inside tile')
-        self.weights = torch.tensor(cfg['weights'], device=device, dtype=torch.float32)
-        self.edges = self.platform + self.tread * torch.arange(self.count, device=device)
-
-    def field(self, scale, dz):
-        # Smooth seeded relief with a level spawn pad and a flat border on all sides.
-        n = round(self.size / scale)
-        if n < 16 or not np.isclose(n * scale, self.size):
-            raise ValueError('horizontal_scale must subdivide an 8 m tile into >=16 cells')
-        rng = np.random.default_rng(self.cfg['seed'])
-        axis = np.linspace(-4, 4, n+1)
-        r = np.maximum(abs(axis[:, None]), abs(axis))
-        fade = np.clip((r - .65) / .55, 0, 1) * np.clip((4 - r) / .5, 0, 1)
-        field = np.zeros((n * len(self.rises)+1, n+1), dtype=np.float32)
-        for level, rise in enumerate(self.cfg['rises']):
-            noise = sum(w * cv2.resize(rng.uniform(-1, 1, (k,k)), (n+1, n+1),
-                                       interpolation=cv2.INTER_CUBIC)
-                        for k, w in ((10, .7), (24, .3)))
-            h = rise * .6 * (1 + noise.clip(-1, 1) * fade) * np.clip((4-r)/.5, 0, 1)
-            field[n*level:n*(level+1)+1] = np.rint(h / dz)
-        return field
-
-    def boxes(self):
-        for level, rise in enumerate(self.cfg['rises']):
-            x = (level + .5) * self.size
-            for i in range(self.count):
-                a = self.platform + i * self.tread
-                # Stack solid slabs for the mountain, surround a bare floor for the pit.
-                yield (x, 20., (self.count-i-.5)*rise), (2*a, 2*a, rise)
-                b = a + self.tread if i+1 < self.count else 4.
-                h = (i+1)*rise
-                for sign in (-1, 1):
-                    d = sign * (a+b)/2
-                    yield (x+d, 28., h/2), (b-a, 2*b, h)
-                    yield (x, 28.+d, h/2), (2*a, b-a, h)
-
-    def height(self, xy):
-        # PNG-style height sampling handles the rough row separately.
-        tile = torch.floor(xy / self.size)
-        col, row = tile.long().unbind(-1)
-        valid = (col >= 0) & (col < len(self.rises))
-        radius = (xy - (tile + .5)*self.size).abs().amax(-1)
-        steps = torch.searchsorted(self.edges, radius, right=True)
-        units = (row == self.MOUNTAIN) * (self.count - steps) + (row == self.PIT) * steps
-        return self.rises[col.clamp(0, len(self.rises)-1)] * units * valid
+class RoughGrid(TrainingGeometry):
+    # Spawn yaw (deg), min/max speed (m/s), approach yaw (deg).
+    route_profiles = ((5., .35, .60, 5.), (15., .25, .80, 10.), (35., .20, 1., 15.))
 
     def assign(self, n):
-        # Keep the family fixed per simulator so a downhill success cannot promote uphill.
-        quantile = (torch.arange(n, device=self.weights.device)+.5)/n
-        return torch.searchsorted(self.weights.cumsum(0)/self.weights.sum(), quantile, right=True).clamp_max(3)
+        # Keep families fixed. A descent must never promote an uphill episode.
+        quantile = (torch.arange(n, device=self.device) + .5) / n
+        weights = torch.tensor(self.cfg['weights'], device=self.device)
+        return torch.searchsorted(weights.cumsum(0), quantile, right=True).clamp_max(len(self.names) - 1)
 
-    def centres(self, env):
-        return (torch.stack((env.stair_level, env.tile_type), 1).float()+.5)*self.size
+    def initialize(self, env):
+        family = env.tile_type
+        env.route_mask = family >= ROUTE_START
+        profiles = [self.route_profiles[self.route_stage(i)] for i in range(len(self.rises))]
+        self.profiles = self.rises.new_tensor(profiles)
+        env.terrain_buf = family != self.FLAT
+        self.initial = env.curriculum_cfg['max_init_level'] + 1
+        # Interleave the review slots so even long, difficult episodes cannot
+        # starve a family of easy examples. The other slots sample at reset.
+        # Count within a family so that a small batch with a single slot for
+        # one terrain never locks that slot into review for the whole run.
+        self.family_counts = family.bincount(minlength=len(self.names))
+        self.stair_families = family.new_tensor([self.MOUNTAIN, self.PIT, *range(ROUTE_START, len(self.names))])
+        first = self.family_counts.cumsum(0) - self.family_counts
+        idx = torch.arange(env.num_envs, device=self.device) - first[family]
+        fraction = self.cfg['review_fraction']
+        self.review = env.terrain_buf & ((idx * fraction).floor() < ((idx + 1) * fraction).floor())
+        self.explore = self.cfg['explore_fraction'] / (1 - fraction)
+        if env.curriculum_cfg['enabled']:
+            env.frontier.random_(self.initial)
+            env.frontier.masked_fill_(~env.terrain_buf, 0)
+            env.stair_level.copy_(env.frontier)
+        self.stop_steps = max(1, round(1.5 / env.dt))
+        self.open_loop_fraction = float(self.cfg.get('open_loop_fraction', 0.))
+        self.stall_advance_m = .08
+        self.stall_grace_steps = max(1, round(2. / env.dt))
+        self.stall_ramp_steps = max(1, round(1. / env.dt))
 
     def spawn(self, env, ids):
-        family = env.tile_type[ids]
-        env.on_stairs[ids] = family >= self.MOUNTAIN
-        env.terrain_buf[ids] = family != self.FLAT
-        env.base_pos[ids, :2] = self.centres(env)[ids] + torch.empty(len(ids), 2, device=env.device).uniform_(-.1, .1)
+        counts = self._variant_counts[env.tile_type[ids], env.stair_level[ids]]
+        env.route_variant[ids] = (torch.rand(len(ids), device=self.device) * counts).long()
+        origin = self.centres(env, ids)
+        route = env.route_mask[ids]
+        env.base_pos[ids, :2] = origin + torch.empty_like(origin).uniform_(-.1, .1)
         env.base_pos[ids, 2] = 0
         env.base_pos[ids, 2] = env.base_init_pos[2] - env._clearance(env.base_pos[ids])[:, 2]
-        half = torch.empty(len(ids), device=env.device).uniform_(-torch.pi/2, torch.pi/2)
+        # Face +X on a route. Free tiles still train all directions.
+        open_loop = route & (torch.rand(len(ids), device=self.device) < self.open_loop_fraction)
+        env.route_open_loop[ids] = open_loop
+        angle = self.profiles[env.stair_level[ids], 0]
+        angle = torch.where(open_loop, angle.clamp_max(3.), angle)
+        half = torch.empty_like(angle).uniform_(-math.pi / 2, math.pi / 2)
+        half *= torch.where(route, angle / 180., 1.)
         env.base_quat[ids, 0] = half.cos()
         env.base_quat[ids, 3] = half.sin()
+        env.braking[ids] = False
+        env.stop_ticks[ids] = 0
+        env.had_contact[ids] = False
+        env.route_progress_x[ids] = env.base_pos[ids, 0] - origin[:, 0]
+        env.stall_ticks[ids] = 0
 
-    def reached(self, env):
-        return (env.base_pos[:, :2] - self.centres(env)).abs().amax(1) >= self.finish
+    def set_deadline(self, env, ids):
+        # The last long flight can take more than 20 s even with perfect tracking.
+        distance = self.finish(env, ids)
+        speed = env.commands[ids, 0].clamp_min(.2)
+        env.route_limit[ids] = ((8 + 2 * distance / speed) / env.dt).ceil().long()
+
+    def stall_scale(self, env):
+        excess = (env.stall_ticks - self.stall_grace_steps).clamp_min(0).float()
+        return (1. - excess / self.stall_ramp_steps).clamp(0., 1.)
+
+    def check(self, env, manager):
+        """Consume one post-physics sample, before reward or command changes."""
+        route = env.route_mask
+        dx, dy = (env.base_pos[:, :2] - self.centres(env)).unbind(1)
+        finish = self.finish(env)
+        outside = route & ((dy.abs() >= 1.15) | (dx < -self.back_limit) | (dx > finish + self.overshoot))
+        env.had_contact |= manager.body_contact
+        # Only steps actually taken under the stop command count as braking.
+        env.stop_ticks += env.braking.long()
+        env.braking |= route & (dx >= finish)
+        # A last-tick arrival still gets the full braking window. Reversing and
+        # returning to a previous position cannot refresh the progress clock.
+        moving = route & ~env.braking
+        advanced = moving & (dx >= env.route_progress_x + self.stall_advance_m)
+        env.route_progress_x = torch.where(advanced, dx, env.route_progress_x)
+        env.stall_ticks = torch.where(moving & ~advanced, env.stall_ticks + 1, 0)
+        manager.off_route = outside
+        manager.route_expired = moving & (env.episode_lengths >= env.route_limit)
+        manager.failure_mask |= outside | manager.route_expired
+
+        stopped = route & (env.stop_ticks >= self.stop_steps)
+        stable = ((env.projected_gravity[:, 2] < -math.cos(math.radians(10)))
+                  & (env.base_pos[:, 2] > .30) & (env.world_velocity[:, :2].norm(dim=1) < .1))
+        braked_ok = stable & (dx > finish - .2)
+        crossed = stopped & braked_ok & ~env.had_contact
+        manager.brake_failed = stopped & ~manager.failure_mask & ~braked_ok
+        free_done = torch.maximum(dx.abs(), dy.abs()) >= finish
+        manager.passed = torch.where(route, crossed, free_done) & ~manager.failure_mask
+        return torch.where(route, stopped, free_done | (env.episode_length_buf >= env.max_episode_length))
 
     def promote(self, env, ids):
         if not env.curriculum_cfg['enabled']:
             return
         rows = ids[env.terrain_buf[ids]]
-        failed = env.termination_manager.failure_mask[rows]
-        passed = self.reached(env)[rows] & ~failed
-        distance = (env.base_pos[rows, :2] - self.centres(env)[rows]).norm(dim=1)
-        demote = ~passed & (distance < .5 * env.travel_budget[rows])
-        level = env.stair_level[rows] + passed.long() - demote.long()
-        count = len(self.rises)
-        env.stair_level[rows] = torch.where(level >= count, torch.randint_like(level, count), level.clamp_min(0))
+        passed = env.termination_manager.passed[rows]
+        distance = (env.base_pos[rows, :2] - self.centres(env, rows)).norm(dim=1)
+        frontier = env.frontier[rows]
+        # Failed probes do not undo progress on the current level.
+        short = env.route_mask[rows] | (distance < .5 * env.travel_budget[rows])
+        down = ~passed & short & (env.stair_level[rows] == frontier)
+        frontier = (frontier + passed.long() - down.long()).clamp(0, len(self.rises) - 1)
+        review = self.review[rows]
+        probe = torch.rand(len(rows), device=self.device) < self.explore
+        env.frontier[rows] = torch.where(review, 0, frontier)
+        env.stair_level[rows] = torch.where(review, torch.randint_like(frontier, self.initial),
+                                            (frontier + probe.long()).clamp_max(len(self.rises) - 1))

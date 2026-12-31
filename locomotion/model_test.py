@@ -40,38 +40,151 @@ class DreamTest(unittest.TestCase):
         total.backward()
         self.assertGreater(actor.encoder[0].weight.grad.norm().item(), 0.)
 
-    def test_grid_geometry(self):
+    def test_predict_next_skips_resets(self):
+        from rsl_rl.modules.dream import DreamActor, DreamLoss, COMMANDS
+        actor = DreamActor(torch.nn.Linear(92, 16), 16, predict_next=True)
+        loss = DreamLoss(16, .01)
+        for param in loss.decoder.parameters():
+            torch.nn.init.zeros_(param)
+        obs = torch.randn(3, 438)
+        privileged = torch.zeros(3, 315)
+        privileged[:2, -1] = 1
+        target = torch.full((3, 73), 100.)
+        target[0] = 1.
+        original = target.clone()
+        done = torch.tensor([False, True, False])
+        _, terms = loss(actor, obs, privileged, target, done)
+        self.assertAlmostEqual(terms[1].item(), (73 - (COMMANDS.stop - COMMANDS.start)) / 73)
+        torch.testing.assert_close(target, original)
+        _, terms = loss(actor, obs, privileged, target, torch.ones_like(done))
+        self.assertEqual(terms[1].item(), 0.)
+        scripted = torch.jit.script(actor)
+        torch.testing.assert_close(scripted(obs), actor(obs))
+        self.assertFalse(hasattr(scripted, 'with_bootstrap'))
+
+    def test_adaboot_ppo_replay(self):
+        from rsl_rl.modules.dream import VELOCITY
+        net = ActorCritic(438, 315, 16, actor_hidden_dims=[16], critic_hidden_dims=[8],
+                          dream=dict(latent_dim=16, kl_weight=.01, predict_next=True))
+        # Freeze the optimizer to compare the rollout and shuffled update distributions.
+        ppo = PPO(net, adaboot=True, learning_rate=0., num_mini_batches=3, num_learning_epochs=2)
+        ppo.init_storage(4, 2, [438], [315], [16])
+        privileged = torch.randn(4, 315)
+        privileged[:, -1] = 1.
+        privileged[:, VELOCITY] = 4.
+        with torch.no_grad():
+            for t in (0, 1):
+                obs = torch.randn(4, 438)
+                obs[:, -1] = torch.arange(4) + 4*t
+                ppo.p_boot = float(t)
+                ppo.act(obs, privileged)
+                if t:
+                    torch.testing.assert_close(net.action_mean, net.act_inference(obs))
+                else:
+                    self.assertFalse(torch.allclose(net.action_mean, net.act_inference(obs)))
+                ppo.process_env_step(torch.rand(4), torch.tensor([True, False, True, False]),
+                                     {'episode_returns': torch.tensor([1., 3.])}, next_obs=obs + 1)
+            ppo.compute_returns(privileged)
+        self.assertTrue(ppo.use_truth[0].all() and not ppo.use_truth[1].any())
+        self.assertEqual(ppo.storage.observations.shape[-1], 438)
+        torch.testing.assert_close(ppo.next_frames[:, :, -1].flatten(), torch.arange(1., 9.))
+        seen = []
+
+        def verify(module, inputs, result):
+            ids = inputs[0][:, -1].long()
+            seen.extend(ids.tolist())
+            torch.testing.assert_close(result, ppo.storage.mu.flatten(0, 1)[ids])
+
+        def verify_targets(module, inputs):
+            _, obs, _, next_frame, done = inputs
+            torch.testing.assert_close(next_frame, obs[:, -73:] + 1)
+            torch.testing.assert_close(done.bool(), obs[:, -1].long() % 2 == 0)
+
+        self.addCleanup(net.actor.policy.register_forward_hook(verify).remove)
+        self.addCleanup(net.auxiliary.register_forward_pre_hook(verify_targets).remove)
+        ppo.update()
+        self.assertEqual(sorted(seen), sorted(list(range(8)) * 2))
+        self.assertAlmostEqual(ppo.p_boot, 1 - np.tanh(.5), places=6)
+        ppo.last_returns.fill_(1.)
+        ppo.update_bootstrap()
+        self.assertEqual(ppo.p_boot, 1.)
+        ppo.last_returns.zero_()
+        ppo.update_bootstrap()
+        self.assertEqual(ppo.p_boot, 0.)
+
+    def test_adaboot_step_mean_and_resume(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from rsl_rl.runners.on_policy_runner import OnPolicyRunner
+
+        cfg = load_config_bundle(DEFAULT_CONFIG)
+        env = SimpleNamespace(num_envs=2, num_obs=438, num_privileged_obs=315, num_actions=16,
+                              training_state=lambda: {}, restore_training_state=lambda state: None)
+        runner = OnPolicyRunner(env, cfg.train)
+        ppo = runner.alg
+        obs = torch.zeros(2, 438)
+        with torch.no_grad():
+            ppo.act(obs, torch.zeros(2, 315))
+            ppo.process_env_step(torch.zeros(2), torch.ones(2, dtype=torch.bool),
+                                 {'episode_returns': torch.tensor([2., 10.]),
+                                  'episode_lengths': torch.tensor([100, 500])}, next_obs=obs)
+        ppo.update_bootstrap()
+        torch.testing.assert_close(ppo.last_returns, torch.full((2,), .02))
+        self.assertEqual(ppo.p_boot, 1.)
+        with TemporaryDirectory() as directory:
+            path = directory + '/model.pt'
+            runner.save(path)
+            ppo.last_returns.zero_()
+            runner.load(path)
+            torch.testing.assert_close(ppo.last_returns, torch.full((2,), .02))
+            state = torch.load(path, weights_only=True)
+            del state['adaboot_metric']
+            state['last_returns'] = torch.tensor([2., 10.])
+            torch.save(state, path)
+            runner.load(path)
+            self.assertTrue(ppo.last_returns.isnan().all())
+
+    def test_plain_ppo_collection(self):
+        from rsl_rl.modules import ActorCriticRecurrent
+        for cls in (ActorCritic, ActorCriticRecurrent):
+            net = cls(2, 3, 1, actor_hidden_dims=[4], critic_hidden_dims=[4])
+            ppo = PPO(net)
+            ppo.test_mode()
+            self.assertFalse(net.training)
+            ppo.train_mode()
+            self.assertTrue(net.training)
+            ppo.init_storage(2, 1, [2], [3], [1])
+            with torch.no_grad():
+                actions = ppo.act(torch.zeros(2, 2), torch.zeros(2, 3))
+                self.assertEqual(actions.shape, (2, 1))
+                ppo.process_env_step(torch.ones(2), torch.tensor([True, False]), {})
+            with self.assertRaises(ValueError):
+                PPO(net, adaboot=True)
+
+    def test_partial_grid_centres(self):
+        from types import SimpleNamespace
         from locomotion.wheel_legged_env.stairs import RoughGrid
-        cfg = load_config_bundle(DEFAULT_CONFIG).terrain
-        grid = RoughGrid(cfg['stairs'], 'cpu')
-        self.assertEqual(grid.assign(1024).bincount().tolist(), [256]*4)
-        boxes = list(grid.boxes())
-        for col, rise in enumerate(cfg['stairs']['rises']):
-            for row in [2, 3]:
-                for i in range(6):
-                    r = 0 if i == 0 else grid.platform + (i-.5)*grid.tread
-                    for dx, dy in [(r,0),(-r,0),(0,r),(0,-r),(r,r)]:
-                        x,y = 4+8*col+dx, 4+8*row+dy
-                        z = max([0.] + [c+h/2 for (a,b,c),(w,d,h) in boxes
-                                        if abs(a-x)<=w/2 and abs(b-y)<=d/2])
-                        self.assertAlmostEqual(z, rise*(i if row == 3 else 5-i))
-                        self.assertAlmostEqual(grid.height(torch.tensor([[x,y]])).item(), z, places=5)
-        field = grid.field(.1, .001)
-        np.testing.assert_array_equal(field, grid.field(.1, .001))
-        self.assertTrue(field[420:460, 10:25].std() > 5)
+        grid = RoughGrid(load_config_bundle(DEFAULT_CONFIG).terrain['stairs'], 'cpu')
+        batch = SimpleNamespace(tile_type=grid.assign(1024), stair_level=torch.arange(1024) % len(grid.rises))
+        centres = grid.centres(batch)
+        for ids in (torch.tensor([842, 0, 9, 126, 8]), torch.tensor([51]), torch.empty(0, dtype=torch.long)):
+            torch.testing.assert_close(grid.centres(batch, ids), centres[ids])
 
     def test_grid_reset_and_motors(self):
         from locomotion.training import EnvFactory
         cfg = load_config_bundle(DEFAULT_CONFIG)
         cfg.domain_randomization['enabled'] = False
         cfg.environment['random_substep_delay'] = False
+        cfg.terrain['stairs'].update(weights=[.25]*4 + [0.]*6, review_fraction=0., explore_fraction=0.)
         env = EnvFactory(cfg).create_env(num_envs=4, device=genesis_device(), show_viewer=False)
         self.addCleanup(env.close)
         env.stair_level[:] = 5
         env.reset()
         self.assertEqual(env.tile_type.tolist(), [0,1,2,3])
         torch.testing.assert_close(env.base_pos[:,2], env.base_pos.new_full((4,),.42))
-        self.assertAlmostEqual(env.robot.get_pos()[2,2].item(), 1.32, places=5)
+        top = env.grid.height(env.grid.centres(env))[2].item()
+        self.assertGreater(top, 0.)
+        self.assertAlmostEqual(env.robot.get_pos()[2,2].item(), top + .42, places=5)
         self.assertAlmostEqual(env.robot.get_pos()[3,2].item(), .42, places=5)
         mj = MuJoCoEnv(cfg)
         # Isolate motor dynamics from ground contact during the first 40 ms.
@@ -94,17 +207,32 @@ class DreamTest(unittest.TestCase):
         env.contact_force[:, env.robot.get_link('FL_thigh').idx_local, 2] = 10.
         self.assertFalse(env.termination_manager.check_termination().any())
         self.assertTrue((env.reward_functions._reward_collision() == 1).all())
+        # A hit in an earlier physics step counts once per link, even when
+        # the final contact vectors read zero. Only the base ends the episode.
+        early = env.contact_force.norm(dim=-1)
+        early[0, 0] = 100.
+        env.contact_force.zero_()
+        self.assertEqual(env.termination_manager.check_termination(early).tolist(), [True, False, False, False])
+        self.assertTrue(env.termination_manager.body_contact.all())
+        self.assertEqual(env.reward_functions._reward_collision().tolist(), [2., 1., 1., 1.])
+        self.assertFalse(env.contact_force.any())
+        self.assertFalse(env.termination_manager.check_termination().any())
+        self.assertFalse(env.termination_manager.body_contact.any())
         env.speed_stats.zero_()
         env.speed_clock.fill_(env.max_episode_length - 1)
+        env.direct_yaw.zero_()
         env.commands[:, :2] = env.base_lin_vel[:, :2]
-        env.curriculum_learning.update_commands(env.reward_functions._reward_tracking_planar())
+        env.commands[:, 0] = .1
+        env.curriculum_learning.update_commands(env.reward_functions._reward_tracking_planar(),
+                                                env.command_manager.lateral_directions())
         self.assertAlmostEqual(env.command_ranges[0, 0, 1].item(), 1.2, places=5)
         self.assertAlmostEqual(env.command_ranges[1, 0, 1].item(), 1., places=5)
         env.reset_idx(torch.tensor([0, 2], device=env.device))
         torch.testing.assert_close(env.terrain_scan, env._height_scan(slice(None)))
         env.stair_level[:] = 2
+        env.frontier[:] = 2
         env.reset()
-        env.base_pos[2:4, 1] = env.grid.centres(env)[2:4, 1] + env.grid.finish + .05
+        env.base_pos[2:4, 1] = env.grid.centres(env)[2:4, 1] + env.grid.finish(env)[2:4] + .05
         env.episode_lengths[:] = 80
         env.contact_force[3,0,2] = 100
         ids = env.termination_manager.check_termination().nonzero().flatten()
@@ -113,6 +241,14 @@ class DreamTest(unittest.TestCase):
         env.travel_budget[:] = 10.
         env.grid.promote(env, ids)
         self.assertEqual(env.stair_level.tolist(), [2,2,3,1])
+        env.direct_yaw[0] = True
+        saved = env.training_state()
+        env.direct_yaw.zero_()
+        env.restore_training_state(saved)
+        self.assertTrue(env.direct_yaw[0])
+        del saved['env']['direct_yaw']
+        env.restore_training_state(saved)
+        self.assertFalse(env.direct_yaw.any())
 
 
 class Go2WTest(unittest.TestCase):
@@ -160,6 +296,8 @@ class Go2WTest(unittest.TestCase):
 
     def test_physics(self):
         e = MuJoCoEnv(self.cfg)
+        np.testing.assert_allclose(e.model.geom_solref[:, 0], .01)
+        self.assertAlmostEqual(e.model.opt.timestep * e.substeps, .02)
         self.assertEqual(e.model.nv, 22)
         self.assertAlmostEqual(e.model.body_mass.sum(), 19.523, places=3)
         self.assertEqual(len(set(e.vidx)), 16)
@@ -177,6 +315,30 @@ class Go2WTest(unittest.TestCase):
         e.step(torch.zeros(1, 16))
         self.assertTrue(e.body_contact and e.failure)
         e.reset()
+        self.assertFalse(e.body_contact or e.failure)
+
+    def test_transient_base_contact(self):
+        import mujoco as mj
+        from unittest.mock import patch
+
+        e = MuJoCoEnv(self.cfg)
+        e.age = 70
+        pose = e.data.qpos.copy()
+        e.data.qpos[2] = .02
+        step = mj.mj_step
+
+        def single_impact(model, data):
+            step(model, data)
+            # Only the first substep collides. Return the robot to clear air
+            # before the other three, retaining the real contact solver output.
+            data.qpos[:] = pose
+            data.qvel.fill(0.)
+
+        with patch.object(mj, 'mj_step', single_impact):
+            e.step(torch.zeros(1, 16))
+        self.assertEqual(e.data.ncon, 0)
+        self.assertTrue(e.body_contact and e.failure)
+        e.step(torch.zeros(1, 16))
         self.assertFalse(e.body_contact or e.failure)
 
     def test_batched_motors(self):
@@ -214,6 +376,9 @@ class Go2WTest(unittest.TestCase):
             MuJoCoEnv(self.cfg, terrain=True, course=course)
 
     def test_rough_course(self):
+        import mujoco as mj
+        from locomotion.terrain import above_ground
+
         course = Course('rough', relief=.5)
         field = course.field()
         np.testing.assert_array_equal(field, course.field())
@@ -223,13 +388,22 @@ class Go2WTest(unittest.TestCase):
         env = MuJoCoEnv(self.cfg, course=course)
         self.assertAlmostEqual(env.base_pos[0, 2].item(), .42, places=5)
         self.assertAlmostEqual(env.model.hfield_size[0, 2], .5)
-        np.testing.assert_allclose(env.model.hfield_data, field.T.ravel() / 255.)
+        np.testing.assert_allclose(env.model.hfield_data, field[::-1, :].ravel() / 255.)
+        # Test the interiors of both triangles, where matching grid nodes
+        # alone cannot detect an incorrect diagonal or bilinear interpolation.
+        xy = np.random.default_rng(37).uniform([course.edge, .01], [course.rough_end, course.width-.01], (256, 2))
+        points = np.column_stack((xy, np.ones(len(xy))))
+        geom = env.model.geom('terrain').id
+        down = np.array([0., 0., -1.])
+        distances = [mj.mj_rayHfield(env.model, env.data, geom, p, down) for p in points]
+        expected = above_ground(torch.from_numpy(points), env.heights.double(), env.scale)
+        np.testing.assert_allclose(distances, expected[:, 2].numpy(), atol=1e-6)
 
     def test_height_field(self):
         from locomotion.terrain import above_ground, read_field
         e = MuJoCoEnv(self.cfg, terrain=True)
         expected = torch.from_numpy(read_field(self.cfg.terrain)).float()
-        actual = torch.tensor(e.model.hfield_data).reshape(expected.T.shape).T
+        actual = torch.tensor(e.model.hfield_data).reshape(expected.shape).flip(0)
         torch.testing.assert_close(actual * 255., expected)
         xy = torch.tensor([[3., 4., 1.], [-1., 1., 1.]])
         z = above_ground(xy, e.heights, e.scale)[:, 2]
@@ -346,18 +520,34 @@ class Go2WTest(unittest.TestCase):
         self.assertEqual(env.age, 0)
 
     def test_course_scoring(self):
-        from locomotion.wheel_legged_eval import measure_course
+        from locomotion.wheel_legged_eval import compare_course_backends, measure_course
         c = Course('stairs')
         end = dict(x=c.finish, y=c.width / 2, z=.4, world_z=.4, tilt_deg=1., heading=0.,
                    vx=0., vy=0., failure=False, body_contact=False, t=14.)
         top = dict(end, segment='cross', x=c.edge + c.count * c.tread, world_z=1.)
         cross = dict(end, segment='cross')
         stop = dict(end, segment='stop', relative_time=1.5)
-        self.assertTrue(measure_course([top, cross, stop], c)['passed'])
-        for rows in ([top, cross], [cross, stop], [dict(top, body_contact=True), cross, stop],
-                     [top, cross, dict(stop, failure=True)], [top, cross, dict(stop, vy=.5)],
-                     [dict(top, y=.2), cross, stop]):
-            self.assertFalse(measure_course(rows, c)['passed'])
+        passed = measure_course([top, cross, stop], c)
+        self.assertTrue(passed['passed'])
+        self.assertEqual(passed['failure_reason'], 'none')
+        self.assertAlmostEqual(passed['progress_m'], c.finish - c.start)
+        for reason, rows in [('brake_failed', [top, cross]), ('not_climbed', [cross, stop]),
+                             ('body_contact', [dict(top, body_contact=True), cross, stop]),
+                             ('fall', [top, cross, dict(stop, failure=True)]),
+                             ('brake_failed', [top, cross, dict(stop, vy=.5)]),
+                             ('out_of_bounds', [dict(top, y=.2)]), ('timeout', [top])]:
+            report = measure_course(rows, c)
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['failure_reason'], reason)
+            self.assertEqual(report['timed_out'], reason == 'timeout')
+            self.assertEqual(report['brake_failed'], reason == 'brake_failed')
+        gap = compare_course_backends(passed, measure_course([top], c))
+        self.assertFalse(gap['passed_match'] or gap['failure_reason_match'])
+        self.assertAlmostEqual(gap['progress_diff_m'], c.finish - top['x'])
+        self.assertEqual(gap['x_diff_m'], gap['progress_diff_m'])
+        for key in ('peak_z_diff_m', 'max_tilt_diff_deg', 'max_lateral_diff_m',
+                    'max_heading_diff_deg', 'elapsed_diff_s', 'contact_steps_diff'):
+            self.assertEqual(gap[key], 0)
 
     def test_display_geometry(self):
         import mujoco as mj
@@ -394,6 +584,16 @@ class Go2WTest(unittest.TestCase):
         ppo.compute_returns(torch.full_like(before, 9.))
         torch.testing.assert_close(ppo.storage.returns.flatten(), torch.tensor([4.95, 0.]))
 
+    def test_lstm_batches_keep_critic_memory(self):
+        buf = RolloutStorage(2, 3, [1], [1], [1])
+        buf.dones[0, 0] = 1
+        state = torch.arange(6.).reshape(3, 1, 2, 1)
+        buf.saved_hidden_states_a = [state, state + 10]
+        buf.saved_hidden_states_c = [state + 20, state + 30]
+        actor, critic = next(buf.reccurent_mini_batch_generator(1, 1))[-2]
+        for i, memory in enumerate((*actor, *critic)):
+            torch.testing.assert_close(memory.flatten(), torch.tensor([0., 2., 1.]) + 10 * i)
+
     def test_minibatches(self):
         buf = RolloutStorage(2, 5, [1], [None], [1])
         buf.observations.flatten().copy_(torch.arange(10))
@@ -409,6 +609,8 @@ class Go2WTest(unittest.TestCase):
         for override in ('environment.substeps=true', 'environment.control_dt=0',
                          'environment.num_actions=12', 'observations.history_length=8',
                          'commands.lin_vel_x_range=[1, -1]', 'train.algorithm.gamma=1.1',
+                         'commands.lateral_fraction=1.1', 'commands.lateral_speeds=[0.1, 0.61]',
+                         'commands.lateral_speeds=[0.4, 0.1]', 'train.algorithm.adaboot=1',
                          'terrain.fraction=.nan', 'train.runner.save_interval=0'):
             with self.subTest(override=override), self.assertRaises((TypeError, ValueError)):
                 load_config_bundle(DEFAULT_CONFIG, overrides=[override])
@@ -420,6 +622,21 @@ class Go2WTest(unittest.TestCase):
                                             'train.runner.max_iterations=99'], max_iterations=2)
         self.assertEqual(cfg.train['runner']['experiment_name'], 'custom')
         self.assertEqual(cfg.train['runner']['max_iterations'], 2)
+
+    def test_main_amp_only_differ_by_prior_and_name(self):
+        main = load_config_bundle(DEFAULT_CONFIG).as_dict()
+        amp = load_config_bundle(DEFAULT_CONFIG.with_name('wheel_legged_amp.yaml')).as_dict()
+        self.assertEqual(main['train']['runner']['experiment_name'], 'go2w_main')
+        self.assertEqual(amp['train']['runner']['experiment_name'], 'go2w_amp')
+        self.assertFalse(main['train']['amp']['enabled'])
+        self.assertTrue(amp['train']['amp']['enabled'])
+        amp['train']['amp']['enabled'] = False
+        amp['train']['runner']['experiment_name'] = 'go2w_main'
+        self.assertEqual(main, amp)
+        weights = main['reward']['weights']
+        self.assertEqual(weights['gait_lateral_prior'], 0.)
+        self.assertEqual(weights['gait_duty_imbalance'], 0.)
+        self.assertEqual(weights['standstill_brake'], -.8)
 
     def test_config_snapshot(self):
         from tempfile import TemporaryDirectory
@@ -433,6 +650,102 @@ class Go2WTest(unittest.TestCase):
     def test_override_typo(self):
         with self.assertRaises(KeyError):
             load_config_bundle(DEFAULT_CONFIG, overrides=['reward.weights.typo=1'])
+
+    def test_wheel_rewards(self):
+        from types import SimpleNamespace
+        from locomotion.robot_model import WHEEL_RADIUS, WHEEL_WIDTH
+        from locomotion.wheel_legged_env.services.rewards import RewardFunctions, wheel_support
+        # Rest, rolling, loaded skid, low swing, clear swing above raised ground.
+        pos = torch.zeros(5, 4, 3)
+        pos[..., 2] = WHEEL_RADIUS + .1
+        pos[4, :, 2] += self.cfg.reward['swing_height_m']
+        quat = torch.zeros(5, 4, 4)
+        quat[..., 0] = 1.
+        vel, ang = torch.zeros_like(pos), torch.zeros_like(pos)
+        vel[1, :, 0] = 10 * WHEEL_RADIUS
+        ang[1, :, 1] = 10.
+        vel[2:, :, 1] = -.4
+        force = torch.zeros_like(pos)
+        force[:3, :, 2] = 25.
+        robot = SimpleNamespace(get_links_pos=lambda ids: pos, get_links_quat=lambda ids: quat,
+                                get_links_vel=lambda ids: vel, get_links_ang=lambda ids: ang)
+        env = SimpleNamespace(dt=.02, device='cpu', env_cfg=self.cfg.environment, robot=robot,
+                              feet_indices=list(range(4)), contact_force=force,
+                              reward_cfg=dict(failure_cost=0., swing_height_m=self.cfg.reward['swing_height_m'],
+                                              weights={'lateral_slip': -1., 'swing_deficit': -1.}),
+                              _clearance=lambda point: point - torch.tensor([0., 0., .1]),
+                              termination_manager=SimpleNamespace(failure_mask=torch.zeros(5, dtype=torch.bool)))
+        rewards = RewardFunctions(env)
+        _, values = rewards.compute_total_reward()
+        torch.testing.assert_close(values['lateral_slip'], torch.tensor([0., 0., .4, 0., 0.]))
+        torch.testing.assert_close(values['swing_deficit'], torch.tensor([0., 0., 0., .4, 0.]))
+        torch.testing.assert_close(rewards.point[0, :, 1], torch.tensor([.0481, -.0481] * 2))
+        force[1].zero_()
+        vel[3] = torch.tensor([.4, 0., 0.])
+        _, values = rewards.compute_total_reward()
+        # A wheel rolling at its surface speed stays unpenalized when unloaded.
+        torch.testing.assert_close(values['swing_deficit'], torch.tensor([0., 0., 0., .4, 0.]))
+        # Rolling direction turns with yaw. Tilt changes the supporting edge.
+        quat[1] = torch.tensor([.5**.5, 0., 0., .5**.5])
+        ang[1] = 0.
+        quat[0] = torch.tensor([np.cos(.2), np.sin(.2), 0., 0.])
+        point, slip, _ = wheel_support(pos, quat, vel, ang, rewards.offset)
+        self.assertAlmostEqual(slip[1, 0].item(), 10 * WHEEL_RADIUS, places=5)
+        self.assertAlmostEqual(point[0, 0, 2].item(), WHEEL_RADIUS + .1 - WHEEL_RADIUS * np.cos(.4)
+                               + (.0481 - WHEEL_WIDTH/2) * np.sin(.4), places=5)
+
+    def test_side_commands_and_curriculum(self):
+        from types import SimpleNamespace
+        from locomotion.wheel_legged_env.managers.command import CommandManager
+        from locomotion.wheel_legged_env.services.progression import CurriculumLearning
+        from locomotion.wheel_legged_env.services.rewards import RewardFunctions
+        torch.manual_seed(32)
+        n = 10000
+        e = SimpleNamespace(device='cpu', num_envs=n, command_cfg=self.cfg.commands, curriculum_cfg=self.cfg.curriculum,
+                            grid=None, route_mask=torch.zeros(n, dtype=torch.bool), braking=torch.zeros(n, dtype=torch.bool),
+                            speed_clock=torch.tensor(0), speed_stats=torch.zeros(2, 2), max_episode_length=1,
+                            commands=torch.zeros(n, 3), heading=torch.zeros(n), forward_world=torch.ones(n, 3),
+                            env_cfg=self.cfg.environment, reward_cfg=self.cfg.reward, dt=.02)
+        e.direct_yaw = torch.zeros(n, dtype=torch.bool)
+        e.episode_lengths = torch.zeros(n, dtype=torch.long)
+        mgr = e.command_manager = CommandManager(e)
+        mgr.resample_commands(torch.arange(n))
+        mgr.update_heading()
+        e.forward_world.neg_()
+        mgr.update_heading()
+        x, y, yaw = e.commands.unbind(1)
+        side = (x == 0) & (y != 0)
+        self.assertAlmostEqual(side.float().mean().item(), .25, delta=.02)
+        self.assertAlmostEqual((y[side] > 0).float().mean().item(), .5, delta=.04)
+        self.assertFalse(yaw[side].any())
+        self.assertLessEqual(yaw.abs().max().item(), 1.)
+        torch.testing.assert_close(y[side].abs().unique(), mgr.speeds)
+        e.commands.zero_()
+        e.direct_yaw.zero_()
+        y[::2], y[1::2] = .24, -.24
+        e.base_lin_vel = e.commands * (.164/.24)
+        score = RewardFunctions(e)._reward_tracking_planar()
+        self.assertLess(score.max().item(), .85)
+        torch.testing.assert_close(score[::2], score[1::2])
+        e.base_lin_vel.zero_()
+        self.assertLess(RewardFunctions(e)._reward_tracking_planar().max().item(), .2)
+        curriculum = CurriculumLearning(e)
+        curriculum.update_commands((y > 0).float(), mgr.lateral_directions())
+        self.assertAlmostEqual(mgr.lateral_limit.item(), .24)
+        # Even perfect tracking at the frontier needs both directions at lower speeds.
+        curriculum.update_commands(torch.ones(n), mgr.lateral_directions())
+        self.assertAlmostEqual(mgr.lateral_limit.item(), .24)
+        y[:6] = torch.tensor([.12, -.12, .18, -.18, .24, -.24])
+        score = RewardFunctions(e)._reward_tracking_planar()
+        self.assertLess(score[:6].max().item(), .25)
+        curriculum.update_commands((y != -.12).float(), mgr.lateral_directions())
+        self.assertAlmostEqual(mgr.lateral_limit.item(), .24)
+        curriculum.update_commands(torch.ones(n), mgr.lateral_directions())
+        self.assertAlmostEqual(mgr.lateral_limit.item(), .36)
+        self.assertEqual(e.command_ranges[:, 0, 1].max().item(), 1.)
+        e.commands[:, 0] = .5
+        score = RewardFunctions(e)._reward_tracking_planar()
+        torch.testing.assert_close(score, torch.exp(-4 * e.commands[:, :2].square().sum(1)))
 
     def test_reward_ablation(self):
         from types import SimpleNamespace
@@ -501,11 +814,17 @@ class Go2WTest(unittest.TestCase):
         env.episode_length_buf[:2] = env.max_episode_length - 1
         env.episode_lengths[:2] = env.max_episode_length - 1
         previous = env.io.history.clone()
+        env.set_commands(slice(None), [[0., .24, 0.], [0., -.24, .1], [.2, -.24, 0.]])
         q = env.robot.get_qpos().clone()
         q[1, 3:7] = torch.tensor([0., 1., 0., 0.], device=env.device)
         env.robot.set_qpos(q, zero_velocity=True)
         obs, privileged, reward, done, info = env.step(torch.ones_like(env.actions) * .1)
         self.assertEqual(done.tolist(), [True, True, False])
+        torch.testing.assert_close(info['episode_returns'], reward[:2])
+        self.assertEqual(env.lateral_tracking[:, 0].tolist(), [1., 0.])
+        metrics = env.lateral_metrics()
+        self.assertIn('Gait/left_clear_2cm', metrics)
+        self.assertNotIn('Tracking/right_vy_mae', metrics)
         self.assertEqual(info['time_outs'].tolist(), [1., 0., 0.])
         self.assertEqual(env.episode_length_buf.tolist(), [0, 0, 1])
         terminal = info['terminal_observations']
@@ -521,6 +840,14 @@ class Go2WTest(unittest.TestCase):
         self.assertTrue(env.actions[2].any())
         self.assertTrue((reward >= 0).all())
         self.assertTrue(torch.isfinite(obs).all())
+        env.reset_iteration()
+        env.reward_functions.terms.pop('swing_deficit')
+        env.set_commands(slice(None), [0., -.12, 0.])
+        env.step(torch.zeros_like(env.actions))
+        metrics = env.lateral_metrics()
+        self.assertNotIn('Gait/right_clear_2cm', metrics)
+        self.assertNotIn('Tracking/left_vy_mae', metrics)
+        self.assertAlmostEqual(metrics['Tracking/right_vy_mae'], (env.base_lin_vel[:, 1] + .12).abs().mean().item())
 
 
 if __name__ == '__main__':

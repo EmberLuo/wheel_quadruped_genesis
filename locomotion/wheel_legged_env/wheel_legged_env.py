@@ -6,7 +6,7 @@ from genesis.utils.geom import inv_quat, transform_by_quat
 from rsl_rl.modules import dream as layout
 
 from ..policy_io import PolicyIO
-from ..terrain import above_ground
+from ..terrain import ROUTE_START, above_ground
 from . import checkpoint
 from .core.robot_properties import RobotPropertiesManager
 from .core.scene import SceneManager
@@ -29,8 +29,6 @@ class WheelLeggedEnv:
         # Configuration parameters
         self.num_envs = num_envs
         self.num_obs = obs_cfg["num_obs"]
-        self.num_slice_obs = obs_cfg["num_slice_obs"]
-        self.history_length = obs_cfg["history_length"]
         self.num_privileged_obs = obs_cfg['privileged_dim'] if train_mode else None
         self.num_actions = env_cfg["num_actions"]
         self.num_commands = command_cfg["num_commands"]
@@ -48,8 +46,6 @@ class WheelLeggedEnv:
         self.max_episode_length = math.ceil(env_cfg['episode_length_s'] / self.dt)
         self.command_period = max(1, round(env_cfg['resampling_time_s'] / self.dt))
         self.io = PolicyIO(env_cfg, obs_cfg, num_envs, self.device)
-        if train_mode:
-            self.reward_functions = RewardFunctions(self)
         scene = SceneManager(self)
         if saved_scene is None:
             scene.create_scene(show_viewer, num_view)
@@ -64,15 +60,16 @@ class WheelLeggedEnv:
         properties.init_force_limits()
         if self.num_privileged_obs and self.num_privileged_obs != layout.VELOCITY.stop + self.robot.n_links * 3 + layout.SCAN_DIM + 1:
             raise ValueError('Critic width does not match actual robot contact links')
-        self.penalised_links = [link.idx_local for link in self.robot.links
-                                if link.name == 'base' or link.name.endswith(('_thigh', '_calf'))]
         self.feet_indices = [self.robot.get_link(name).idx_local for name in env_cfg['foot_link']]
-        self.command_manager = CommandManager(self)
-        self.command_manager.init_command_ranges()
-        self.curriculum_learning = CurriculumLearning(self)
-        self.domain_randomization = DomainRandomization(self)
         self.termination_manager = TerminationManager(self)
         self._init_buffers()
+        if train_mode:
+            self.penalised_links = [link.idx_local for link in self.robot.links
+                                    if link.name == 'base' or link.name.endswith(('_thigh', '_calf'))]
+            self.reward_functions = RewardFunctions(self)
+            self.command_manager = CommandManager(self)
+            self.curriculum_learning = CurriculumLearning(self)
+            self.domain_randomization = DomainRandomization(self)
         self.reset()
 
     def _init_buffers(self):
@@ -80,11 +77,9 @@ class WheelLeggedEnv:
             return torch.zeros((self.num_envs, *shape), device=self.device, dtype=dtype)
 
         self.base_pos = zeros(3)
-        self.scan_grid = torch.cartesian_prod(torch.linspace(-.8, .8, 17, device=self.device),
-                                              torch.linspace(-.5, .5, 11, device=self.device))
-        self.terrain_scan = None
         self.base_quat = zeros(4)
         self.base_lin_vel = zeros(3)
+        self.world_velocity = zeros(3)
         self.base_ang_vel = zeros(3)
         self.global_gravity = zeros(3)
         self.global_gravity[:, 2] = -1
@@ -96,23 +91,46 @@ class WheelLeggedEnv:
         self.dof_pos = zeros(self.num_actions)
         self.dof_vel = zeros(self.num_actions)
         self.last_dof_vel = zeros(self.num_actions)
-        self.heading = zeros()
-        self.travel_budget = zeros()
-        self.speed_stats = torch.zeros(2, 2, device=self.device)
-        self.speed_clock = torch.zeros((), device=self.device, dtype=torch.long)
         self.commands = zeros(self.num_commands)
         self.rew_buf = zeros()
         self.episode_length_buf = zeros(dtype=torch.long)  # staggered timeout clock
         self.episode_lengths = zeros(dtype=torch.long)  # actual age since reset
-        self.terrain_buf = zeros(dtype=torch.bool)
-        self.stair_level = zeros(dtype=torch.long)
-        self.on_stairs = zeros(dtype=torch.bool)
-        self.tile_type = self.grid.assign(self.num_envs) if self.grid else zeros(dtype=torch.long)
-        if self.grid and self.curriculum_cfg['enabled']:
-            high = min(len(self.grid.rises), self.curriculum_cfg['max_init_level'] + 1)
-            self.stair_level.random_(high)
-            self.stair_level[self.tile_type == self.grid.FLAT] = 0
+        self.travel_budget = zeros()
         self.episode_sums = {}
+        if not self.mode:
+            return
+
+        self.scan_grid = torch.cartesian_prod(torch.linspace(-.8, .8, 17, device=self.device),
+                                              torch.linspace(-.5, .5, 11, device=self.device))
+        self.terrain_scan = None
+        self.heading = zeros()
+        self.speed_stats = torch.zeros(2, 2, device=self.device)
+        self.speed_clock = torch.zeros((), device=self.device, dtype=torch.long)
+        self.braking = zeros(dtype=torch.bool)
+        self.direct_yaw = zeros(dtype=torch.bool)
+        self.collect_amp_obs = False
+        self.last_loaded = zeros(4, dtype=torch.bool)
+        self.foot_air_time = zeros(4)
+        self.foot_contact_time = zeros(4)
+        self.foot_air_ema = zeros(4)
+        self.swing_peak_gap = zeros(4)
+        self.swing_start_y = zeros(4)
+        self.nominal_axle_y = torch.tensor([.142, -.142, .142, -.142], device=self.device)
+        if self.grid:
+            self.tile_type = self.grid.assign(self.num_envs)
+            self.stair_level = zeros(dtype=torch.long)
+            self.frontier = zeros(dtype=torch.long)
+            self.route_limit = zeros(dtype=torch.long)
+            self.route_variant = zeros(dtype=torch.long)
+            self.route_open_loop = zeros(dtype=torch.bool)
+            self.route_progress_x = zeros()
+            self.stall_ticks = zeros(dtype=torch.long)
+            self.stop_ticks = zeros(dtype=torch.long)
+            self.had_contact = zeros(dtype=torch.bool)
+            self.grid.initialize(self)
+        else:
+            self.terrain_buf = zeros(dtype=torch.bool)
+            self.route_mask = zeros(dtype=torch.bool)
         self.reset_iteration()
 
     @property
@@ -139,7 +157,8 @@ class WheelLeggedEnv:
         self.base_pos = self._clearance(r.get_pos())
         self.base_quat = r.get_quat()
         inv = inv_quat(self.base_quat)
-        self.base_lin_vel = transform_by_quat(r.get_vel(), inv)
+        self.world_velocity = r.get_vel()
+        self.base_lin_vel = transform_by_quat(self.world_velocity, inv)
         self.base_ang_vel = transform_by_quat(r.get_ang(), inv)
         self.projected_gravity = transform_by_quat(self.global_gravity, inv)
         self.forward_world = transform_by_quat(self.forward_axis, self.base_quat)
@@ -152,45 +171,70 @@ class WheelLeggedEnv:
 
     def _simulate(self, actions):
         position, velocity = self.io.targets(actions)
-        split = self.mode and self.env_cfg.get('random_substep_delay')
-        steps = self.env_cfg['substeps'] if split else 1
-        if split:
+        steps = self.env_cfg['substeps']
+        delay = None
+        if self.mode and self.env_cfg.get('random_substep_delay'):
             delay = torch.randint(steps, (self.num_envs, 1), device=self.device)
+        peak = None
         for i in range(steps):
-            if split and i < steps - 1:
+            last = i == steps - 1
+            if delay is not None and not last:
                 u = torch.where(i < delay, self.io.previous_filtered, self.actions)
                 pos, vel = self.io.motor_targets(u)
             else:
                 pos, vel = position, velocity
-                if split:
+                if delay is not None:
                     self.io.applied_actions.copy_(self.actions)
             self.robot.control_dofs_position(pos, self.joint_dof_idx)
             self.robot.control_dofs_velocity(vel, self.wheel_dof_idx)
-            self.scene.step()
+            self.scene.step(update_visualizer=last)
+            if not last:  # _read_state reads the final vectors for the critic and wheel loads.
+                force = self.robot.get_links_net_contact_force().norm(dim=-1)
+                peak = force if peak is None else torch.maximum(peak, force)
         if self.scene.get_error_envs_mask().any():
             raise FloatingPointError('Genesis reported a solver error')
+        return peak
+
+    def axle_positions_body(self):
+        relative = self.robot.get_links_pos(self.feet_indices) - self.robot.get_pos()[:, None]
+        inv = inv_quat(self.base_quat).repeat_interleave(4, 0)
+        return transform_by_quat(relative.flatten(0, 1), inv).reshape(self.num_envs, 4, 3)
+
+    def get_amp_observations(self):
+        """Clean physical state for the discriminator only, in the trunk frame."""
+        return torch.cat((self.dof_pos[:, self.io.legs], self.base_lin_vel,
+                          self.base_ang_vel, self.dof_vel[:, self.io.legs]), dim=1)
 
     def step(self, actions):
         self.last_dof_vel.copy_(self.dof_vel)
-        self._simulate(actions)
+        earlier_contacts = self._simulate(actions)
         self._read_state()
         self.episode_length_buf += 1
         self.episode_lengths += 1
-        done = self.termination_manager.check_termination()
+        done = self.termination_manager.check_termination(earlier_contacts)
         timeout = self.termination_manager.timeout_mask
         info = {'time_outs': timeout.float()}
         if self.mode:
             self.travel_budget += self.commands[:, :2].norm(dim=1) * self.dt
             self._score_transition()
+            if self.collect_amp_obs:
+                info['amp_next_obs'] = self.get_amp_observations()
+                info['amp_terrain_mask'] = self.terrain_buf.clone()
+                info['amp_route_mask'] = self.route_mask.clone()
+                info['amp_failure'] = self.termination_manager.failure_mask.clone()
+                # Exclude spawn transients from the physical replay buffer.
+                info['amp_valid'] = ~info['amp_failure'] & (self.episode_lengths > 1)
             # Peek before auto-reset. Neither terminal nor continuing histories advance here.
             truncated = timeout.nonzero().flatten()
             if truncated.numel():
                 terminal = self._observe(truncated, advance=False)
                 info['terminal_observations'] = self._critic(terminal, truncated) if self.num_privileged_obs else terminal
-            periodic = (self.episode_lengths.remainder(self.command_period) == 0) & ~done
+            periodic = (self.episode_lengths.remainder(self.command_period) == 0) & ~done & ~self.route_mask
             self.command_manager.resample_commands(periodic.nonzero().flatten())
             ids = done.nonzero().flatten()
             if ids.numel():
+                info['episode_returns'] = self.episode_sums['return'][ids]
+                info['episode_lengths'] = self.episode_lengths[ids]
                 info['episode'] = self._finish_episodes(ids)
                 self.reset_idx(ids)
             self.command_manager.update_heading()
@@ -202,16 +246,57 @@ class WheelLeggedEnv:
         tracking = terms.get('tracking_planar')
         if tracking is None:  # Reward ablation still needs the curriculum score.
             tracking = self.reward_functions._reward_tracking_planar()
-        self.curriculum_learning.update_commands(tracking)
+        side = self.command_manager.lateral_directions()
+        self.curriculum_learning.update_commands(tracking, side)
         terms['return'] = self.rew_buf
         for key, value in terms.items():
             if key not in self.episode_sums:
                 self.episode_sums[key] = torch.zeros_like(self.rew_buf)
             self.episode_sums[key].add_(value)
-        measured = torch.stack((self.base_lin_vel[:, 0], self.base_ang_vel[:, 2]), dim=1)
-        error = (self.commands[:, [0, 2]] - measured).abs()
+        measured = torch.cat((self.base_lin_vel[:, :2], self.base_ang_vel[:, 2:3]), dim=1)
+        error = (self.commands - measured).abs()
         self.error_sum += error.sum(0)
         self.sample_count += self.num_envs
+        if self.command_manager.has_lateral:
+            self.lateral_tracking[:, 0] += side.sum(1)
+            self.lateral_tracking[:, 1] += (side * error[:, 1]).sum(1)
+            if 'swing_deficit' in terms:
+                wheels = self.reward_functions
+                clear = ((wheels.gap >= .02) & ~wheels.loaded).float().mean(1)
+                self.lateral_tracking[:, 2] += (side * clear).sum(1)
+
+    def lateral_metrics(self):
+        if not self.command_manager.has_lateral:
+            return {}
+        stats = {'Curriculum/lateral_speed': self.command_manager.lateral_limit.item()}
+        for name, (count, error, clear) in zip(('left', 'right'), self.lateral_tracking.tolist()):
+            if count:
+                stats[f'Tracking/{name}_vy_mae'] = error / count
+                if 'swing_deficit' in self.reward_functions.terms:
+                    stats[f'Gait/{name}_clear_2cm'] = clear / count
+        return stats
+
+    def terrain_metrics(self):
+        # Levels are per environment. Results count all completed episodes, including repeated resets.
+        stats = {}
+        counts = self.grid.family_counts
+        levels = torch.zeros_like(counts).index_add_(0, self.tile_type, self.stair_level)
+        means = (levels / counts.clamp_min(1)).tolist()
+        for i, (count, passed, fell, outside, expired, brake_failed, contact) in enumerate(self.terrain_results.tolist()):
+            key = 'Curriculum/' + self.grid.names[i]
+            stats[key + '_level'] = means[i]
+            stats[key + '_episodes'] = count
+            if count:
+                stats[key + '_pass_rate'] = passed / count
+                stats[key + '_fall_rate'] = fell / count
+                stats[key + '_contact_rate'] = contact / count
+                if i >= ROUTE_START:
+                    stats[key + '_off_route_rate'] = outside / count
+                    stats[key + '_timeout_rate'] = expired / count
+                    stats[key + '_brake_fail_rate'] = brake_failed / count
+        stairs = self.grid.stair_families
+        stats['Curriculum/stair_level'] = levels[stairs].sum() / counts[stairs].sum().clamp_min(1)
+        return stats
 
     def _finish_episodes(self, ids):
         steps = self.episode_lengths[ids].float()
@@ -221,11 +306,11 @@ class WheelLeggedEnv:
         self.finished += len(ids)
         info.update(count=len(ids), fail_rate=failures / len(ids), length=steps.mean())
         if self.grid:
-            completed = self.grid.reached(self)[ids] & ~self.termination_manager.failure_mask[ids]
-            for i, name in ((2, 'mountain'), (3, 'pit')):
-                mask = self.tile_type[ids] == i
-                info[name + '_fraction'] = mask.float().mean()
-                info[name + '_completed'] = (completed & mask).float().mean()
+            manager = self.termination_manager
+            results = torch.stack((torch.ones_like(manager.passed[ids]), manager.passed[ids], manager.fell[ids],
+                                   manager.off_route[ids], manager.route_expired[ids], manager.brake_failed[ids],
+                                   self.had_contact[ids]), dim=1)
+            self.terrain_results.index_add_(0, self.tile_type[ids], results.long())
             self.grid.promote(self, ids)
         return info
 
@@ -247,7 +332,7 @@ class WheelLeggedEnv:
     def _critic(self, obs, rows):
         forces = self.contact_force[rows].flatten(1) / 25. - 1.
         heights = (self.terrain_scan[rows] - .5).clamp(-1., 1.) * 5
-        if self.obs_cfg['noise']['use']:
+        if self.obs_cfg['noise']['use'] and self.obs_cfg['noise']['height']:
             heights += torch.empty_like(heights).uniform_(-1, 1) * self.obs_cfg['noise']['height'] * 5
         valid = (self.episode_lengths[rows, None] >= layout.HISTORY).float()
         vel = self.base_lin_vel[rows] * self.obs_cfg['obs_scales']['lin_vel']
@@ -259,7 +344,10 @@ class WheelLeggedEnv:
         return None
 
     def reset_iteration(self):
-        self.error_sum = torch.zeros(2, device=self.device)
+        if self.grid:
+            self.terrain_results = torch.zeros(len(self.grid.names), 7, dtype=torch.long, device=self.device)
+        self.error_sum = torch.zeros(3, device=self.device)
+        self.lateral_tracking = torch.zeros(2, 3, device=self.device)
         self.sample_count = 0
         self.finished = 0
         self.failures = torch.zeros((), device=self.device)
@@ -283,12 +371,21 @@ class WheelLeggedEnv:
         self.base_pos[ids] = self._clearance(self.base_pos[ids])
         self.projected_gravity[ids] = transform_by_quat(self.global_gravity[ids], inv_quat(self.base_quat[ids]))
         self.forward_world[ids] = transform_by_quat(self.forward_axis[ids], self.base_quat[ids])
-        for buffer in (self.dof_vel, self.base_lin_vel, self.base_ang_vel, self.contact_force,
+        for buffer in (self.dof_vel, self.base_lin_vel, self.world_velocity, self.base_ang_vel, self.contact_force,
                        self.episode_length_buf, self.episode_lengths, self.travel_budget, self.last_dof_vel, *self.episode_sums.values()):
             buffer[ids] = 0
         if self.mode:
+            self.last_loaded[ids] = True
+            self.foot_air_ema[ids] = .25
+            self.foot_air_time[ids] = 0
+            self.foot_contact_time[ids] = 0
+            self.swing_peak_gap[ids] = 0
+            self.swing_start_y[ids] = self.nominal_axle_y
+            self.direct_yaw[ids] = False
             self.command_manager.resample_commands(ids)
             self.command_manager.update_heading(ids)
+            if self.grid:
+                self.grid.set_deadline(self, ids)
             if len(ids) == self.num_envs:
                 self.terrain_scan = self._height_scan(slice(None))
             else:

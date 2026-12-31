@@ -32,6 +32,7 @@ MANIFEST
 .env
 .venv
 env/
+!/rsl_rl/rsl_rl/env/
 venv/
 ENV/
 env.bak/
@@ -48,6 +49,7 @@ conda/
 *.swo
 
 # Training logs and checkpoints
+/assets/amp/
 logs/
 *.pt
 *.pth

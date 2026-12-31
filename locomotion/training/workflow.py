@@ -30,6 +30,11 @@ def run_training(args=None) -> Tuple[OnPolicyRunner, ConfigBundle, str]:
         if args.config or args.config_overrides:
             raise ValueError('Full resume uses the original configuration. Use --warm-start to change it.')
         bundle = load_serialized_bundle(args.resume.with_name('cfgs.pkl'))
+        if bundle.terrain.get('stairs') and 'command_mix' not in bundle.terrain['stairs']:
+            raise ValueError('Old training grid. Use --warm-start to transfer the model to the new courses.')
+        if bundle.train.get('amp', {}).get('enabled') and 'dataset_path' not in bundle.train['amp']:
+            raise ValueError('Legacy AMP cannot be resumed. Use --warm-start with wheel_legged_amp.yaml.')
+        bundle.validate()
         if args.max_iterations is not None:
             bundle.train['runner']['max_iterations'] = args.max_iterations
     else:

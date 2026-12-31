@@ -6,20 +6,35 @@ class CurriculumLearning:
     def __init__(self, env):
         self.env = env
 
-    def update_commands(self, scores):
+    def update_commands(self, scores, side):
         e = self.env
         cfg = e.curriculum_cfg
         if not cfg['enabled']:
             return
         # One full episode window of tracking scores, including short tile episodes.
         fast = e.command_manager.fast
-        groups = torch.stack((fast, ~fast)).float()
-        e.speed_stats[:, 0] += (groups * scores).sum(1)
+        # Route speeds follow terrain difficulty. Neither routes nor braking assess free motion.
+        free = ~(e.route_mask | e.braking)
+        eligible = free & ~e.direct_yaw & (e.commands[:, :2].norm(dim=1) >= 1.e-4)
+        lateral = side & eligible
+        groups = torch.stack((fast, ~fast)) & eligible & ~lateral.any(0)
+        e.speed_stats[:, 0] += torch.where(groups, scores, 0.).sum(1)
         e.speed_stats[:, 1] += groups.sum(1)
         e.speed_clock += 1
         ready = e.speed_clock >= e.max_episode_length
         good = (e.speed_stats[:, 0] > cfg['tracking_threshold'] * e.speed_stats[:, 1]).all()
-        increase = (ready & good & fast).float() * cfg['speed_step']
+        if e.command_manager.has_lateral:
+            # A good fast sidestep must not hide a stalled low-speed command.
+            speeds = e.command_manager.speeds
+            bins = lateral[..., None] & (e.commands[:, 1:2].abs() == speeds)
+            e.lateral_stats[..., 0] += torch.where(bins, scores[:, None], 0.).sum(1)
+            e.lateral_stats[..., 1] += bins.sum(1)
+            total, count = e.lateral_stats.unbind(-1)
+            passed = total > cfg['tracking_threshold'] * count
+            exploring = speeds > e.command_manager.lateral_limit
+            e.lateral_bins.add_(ready & (passed | exploring).all()).clamp_(max=len(speeds))
+            e.lateral_stats.mul_(~ready)
+        increase = (ready & good & fast & free).float() * cfg['speed_step']
         e.command_ranges[:, 0, 0].sub_(increase).clamp_(min=-cfg['max_speed'])
         e.command_ranges[:, 0, 1].add_(increase).clamp_(max=cfg['max_speed'])
         e.speed_stats.mul_(~ready)

@@ -38,153 +38,166 @@ import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic
 
+
 class OnPolicyRunner:
-
-    def __init__(self,
-                 env,
-                 train_cfg,
-                 log_dir=None,
-                 device='cpu'):
-
-        self.cfg = train_cfg["runner"]
-        self.alg_cfg = train_cfg["algorithm"]
-        self.policy_cfg = train_cfg["policy"]
+    def __init__(self, env, train_cfg, log_dir=None, device='cpu'):
+        cfg = train_cfg['runner']
+        if cfg['policy_class_name'] != 'ActorCritic' or cfg['algorithm_class_name'] != 'PPO':
+            raise ValueError('Go2W training requires ActorCritic and PPO')
         self.device = device
         self.env = env
-        if self.env.num_privileged_obs is not None:
-            num_critic_obs = self.env.num_privileged_obs
-        else:
-            num_critic_obs = self.env.num_obs
-        if self.cfg['policy_class_name'] != 'ActorCritic':
-            raise ValueError('Go2W history, timeout bootstrap and export require ActorCritic')
-        actor_critic = ActorCritic(self.env.num_obs, num_critic_obs, self.env.num_actions,
-                                   **self.policy_cfg).to(self.device)
-        alg_class = {"PPO": PPO}[self.cfg["algorithm_class_name"]]
-        self.alg: PPO = alg_class(actor_critic, device=self.device, **self.alg_cfg)
-        self.num_steps_per_env = self.cfg["num_steps_per_env"]
-        self.save_interval = self.cfg["save_interval"]
-
-        # init storage and model
-        self.alg.init_storage(self.env.num_envs, self.num_steps_per_env, [self.env.num_obs], [self.env.num_privileged_obs], [self.env.num_actions])
-
-        # Log
+        critic_dim = env.num_privileged_obs if env.num_privileged_obs is not None else env.num_obs
+        net = ActorCritic(env.num_obs, critic_dim, env.num_actions, **train_cfg['policy'])
+        amp = None
+        self.amp_cfg = train_cfg.get('amp', {})
+        if self.amp_cfg.get('enabled'):
+            from locomotion.amp.dataset import PhysicalAMPDataset
+            from rsl_rl.modules.amp_discriminator import AMPModule
+            reference = PhysicalAMPDataset(self.amp_cfg['dataset_path'], env.dt, device)
+            if env.grid and env.terrain_buf.all():
+                raise ValueError('No flat environments for AMP replay. Increase --num_envs or flat weight.')
+            amp = AMPModule(self.amp_cfg, reference, device, train_cfg['seed'])
+            env.collect_amp_obs = True
+            print('AMP reference:', reference.path, len(reference.transitions), 'pairs',
+                  sorted(set(reference.regimes.tolist())), flush=True)
+        self.alg = PPO(net, device=device, amp=amp, **train_cfg['algorithm'])
+        self.num_steps_per_env = cfg['num_steps_per_env']
+        self.save_interval = cfg['save_interval']
+        self.alg.init_storage(env.num_envs, self.num_steps_per_env, [env.num_obs],
+                              [env.num_privileged_obs], [env.num_actions])
         self.log_dir = log_dir
         self.writer = None
-        self.tot_timesteps = 0
-        self.tot_time = 0
         self.current_learning_iteration = 0
         self.restored = False
 
+    def _observations(self, obs, privileged):
+        obs = obs.to(self.device)
+        return obs, obs if privileged is None else privileged.to(self.device)
+
+    def _amp_step(self, obs, infos):
+        amp, cfg = self.alg.amp, self.amp_cfg
+        # All masks and the successor refer to the same transition, before auto-reset.
+        pair = torch.cat((obs, infos['amp_next_obs'].to(self.device)), 1)
+        route = infos['amp_route_mask'].to(self.device)
+        terrain = infos['amp_terrain_mask'].to(self.device)
+        flat = ~terrain & ~route
+        valid = ~infos['amp_failure'].to(self.device)
+        weight = torch.where(route, cfg['route_weight'], torch.where(terrain, cfg['rough_weight'], 1.))
+        style = amp.style_reward(pair) * weight * valid
+        replay = infos['amp_valid'].to(self.device) & flat & valid
+        amp.add_transitions(pair[replay])
+        stats = torch.stack((style.sum(), (style * flat).sum(), flat.sum(), replay.sum()))
+        return style * cfg['reward_coef'] * self.env.dt, stats
+
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        # initialize writer
         if self.log_dir is not None and self.writer is None:
             self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
+        env = self.env
         if init_at_random_ep_len and not self.restored:
-            self.env.episode_length_buf = torch.randint_like(self.env.episode_length_buf, high=int(self.env.max_episode_length))
-        obs = self.env.get_observations()
-        privileged_obs = self.env.get_privileged_observations()
-        critic_obs = privileged_obs if privileged_obs is not None else obs
-        obs, critic_obs = obs.to(self.device), critic_obs.to(self.device)
-        self.alg.actor_critic.train() # switch to train mode (for dropout for example)
-
-        ep_infos = []
-        tot_iter = self.current_learning_iteration + num_learning_iterations
-        for it in range(self.current_learning_iteration, tot_iter):
-            start = time.time()
-            if hasattr(self.env, "reset_iteration"):
-                self.env.reset_iteration()
-            # Rollout
+            env.episode_length_buf = torch.randint_like(env.episode_length_buf, high=int(env.max_episode_length))
+        obs, critic_obs = self._observations(env.get_observations(), env.get_privileged_observations())
+        self.alg.train_mode()
+        amp = self.alg.amp
+        if amp is not None:
+            amp_obs = env.get_amp_observations().to(self.device)
+        final_step = self.current_learning_iteration + num_learning_iterations
+        for step in range(self.current_learning_iteration + 1, final_step + 1):
+            start = time.perf_counter()
+            episodes = []
+            styles = []
+            if hasattr(env, 'reset_iteration'):
+                env.reset_iteration()
             with torch.inference_mode():
-                for i in range(self.num_steps_per_env):
+                for _ in range(self.num_steps_per_env):
                     actions = self.alg.act(obs, critic_obs)
-                    obs, privileged_obs, rewards, dones, infos = self.env.step(actions)
-                    critic_obs = privileged_obs if privileged_obs is not None else obs
-                    obs, critic_obs, rewards, dones = obs.to(self.device), critic_obs.to(self.device), rewards.to(self.device), dones.to(self.device)
-                    self.alg.process_env_step(rewards, dones, infos)
-
+                    obs, privileged, rewards, dones, infos = env.step(actions)
+                    obs, critic_obs = self._observations(obs, privileged)
+                    rewards = rewards.to(self.device)
+                    if amp is not None:
+                        bonus, metrics = self._amp_step(amp_obs, infos)
+                        rewards = rewards + bonus
+                        styles.append(metrics)
+                        amp_obs = env.get_amp_observations().to(self.device)
+                    self.alg.process_env_step(rewards, dones.to(self.device), infos, next_obs=obs)
                     if 'episode' in infos:
-                        ep_infos.append(infos['episode'])
-                stop = time.time()
-                collection_time = stop - start
-
-                # Learning step
-                start = stop
+                        episodes.append(infos['episode'])
+                collected = time.perf_counter()
                 self.alg.compute_returns(critic_obs)
 
-            mean_value_loss, mean_surrogate_loss = self.alg.update()
-            if not (math.isfinite(mean_value_loss) and math.isfinite(mean_surrogate_loss)):
-                raise FloatingPointError("Non-finite PPO loss")
-            stop = time.time()
-            learn_time = stop - start
+            value_loss, policy_loss = self.alg.update()
+            if styles:
+                total, flat_total, flat_count, replay = torch.stack(styles).sum(0).tolist()
+                count = self.num_steps_per_env * env.num_envs
+                self.alg.amp_stats.update(style_reward=total / count, buffer_size=amp.size,
+                                          flat_style_reward=flat_total / max(1, flat_count),
+                                          nonflat_style_reward=(total - flat_total) / max(1, count - flat_count),
+                                          replay_frac=replay / count)
+            if not (math.isfinite(value_loss) and math.isfinite(policy_loss)):
+                raise FloatingPointError('Non-finite PPO loss')
+            self.current_learning_iteration = step
             if self.log_dir is not None:
-                self.log(locals())
-            self.current_learning_iteration = it + 1
-            if self.log_dir and it + 1 < tot_iter and (it + 1) % self.save_interval == 0:
-                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
-            ep_infos.clear()
-
-        self.current_learning_iteration = tot_iter
-        if self.log_dir is not None:
-            self.save(os.path.join(self.log_dir, f'model_{self.current_learning_iteration}.pt'))
+                self.log(final_step, episodes, value_loss, policy_loss, collected - start, time.perf_counter() - collected)
+                if step == final_step or step % self.save_interval == 0:
+                    self.save(os.path.join(self.log_dir, f'model_{step}.pt'))
+        if self.writer is not None:
             self.writer.flush()
 
-    def log(self, locs):
-        self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
-        self.tot_time += locs['collection_time'] + locs['learn_time']
-        iteration_time = locs['collection_time'] + locs['learn_time']
-
-        step = locs['it'] + 1
+    def log(self, final_step, episodes, value_loss, policy_loss, collection_time, learn_time):
+        iteration_time = collection_time + learn_time
+        step = self.current_learning_iteration
         env = self.env
-        vx, yaw = (env.error_sum / env.sample_count).tolist()
+        vx, vy, yaw = (env.error_sum / env.sample_count).tolist()
         stats = {
-            'Loss/value_function': locs['mean_value_loss'],
-            'Loss/surrogate': locs['mean_surrogate_loss'],
+            'Loss/value_function': value_loss,
+            'Loss/surrogate': policy_loss,
             'Loss/learning_rate': self.alg.learning_rate,
             'Policy/mean_noise_std': self.alg.actor_critic.std.mean().item(),
             'Perf/total_fps': int(env.sample_count / iteration_time),
-            'Perf/collection_time': locs['collection_time'],
-            'Perf/learning_time': locs['learn_time'],
+            'Perf/collection_time': collection_time,
+            'Perf/learning_time': learn_time,
             'Curriculum/mean_lin_vel_range': env.command_ranges[:, 0, 1].mean(),
             'Curriculum/mean_ang_vel_range': env.command_ranges[:, 2, 1].mean(),
             'Curriculum/terrain_fraction': env.terrain_buf.float().mean(),
             'Tracking/vx_mae': vx,
+            'Tracking/vy_mae': vy,
             'Tracking/yaw_mae': yaw,
             'Episode/count': env.finished,
         }
+        stats.update(env.lateral_metrics())
+        stats.update({'AMP/' + k: v for k, v in self.alg.amp_stats.items()})
+        if getattr(self.alg, 'symmetry_loss', None) is not None:
+            stats['Loss/symmetry'] = self.alg.symmetry_loss
+        if self.alg.adaboot:
+            stats['Dream/p_boot'] = self.alg.p_boot
         if self.alg.dream_stats is not None:
             for name, value in zip(('velocity', 'reconstruction', 'kl'), self.alg.dream_stats):
                 stats['Dream/' + name] = value
-            if env.grid:
-                for i, name in enumerate(('rough', 'flat', 'mountain', 'pit')):
-                    mask = env.tile_type == i
-                    stats['Curriculum/' + name + '_level'] = (env.stair_level * mask).sum() / mask.sum().clamp_min(1)
-                stats['Curriculum/stair_level'] = (env.stair_level * env.on_stairs).sum() / env.on_stairs.sum().clamp_min(1)
+        if getattr(env, 'grid', None):
+            stats.update(env.terrain_metrics())
         failure = 'n/a'
         if env.finished:
-            episodes = locs['ep_infos']
             for key in episodes[0].keys() - {'count'}:
                 total = sum(info[key] * info['count'] for info in episodes)
                 stats['Episode/' + key] = total / env.finished
-            if getattr(env, 'grid', None):
-                for name in ('mountain', 'pit'):
-                    share = stats['Episode/' + name + '_fraction']
-                    if share > 0:
-                        stats['Curriculum/' + name + '_pass_rate'] = stats['Episode/' + name + '_completed'] / share
             failure = f'{env.failures.item() / env.finished:.4f}'
             stats['Train/mean_reward'] = stats['Episode/return']
             stats['Train/mean_episode_length'] = stats['Episode/length']
         for name, value in stats.items():
             self.writer.add_scalar(name, value, step)
-        print(f"iteration {step}/{locs['tot_iter']} fps={stats['Perf/total_fps']} "
-              f"vx_mae={vx:.4f} yaw_mae={yaw:.4f} episodes={env.finished} fail_rate={failure}", flush=True)
+        print(f"iteration {step}/{final_step} fps={stats['Perf/total_fps']} "
+              f"vx_mae={vx:.4f} vy_mae={vy:.4f} yaw_mae={yaw:.4f} episodes={env.finished} fail_rate={failure}", flush=True)
 
     def save(self, path, infos=None):
         tmp = path + ".tmp"
         torch.save({
             'model_state_dict': self.alg.actor_critic.state_dict(),
+            **({'amp_state_dict': self.alg.amp.state_dict()} if self.alg.amp is not None else {}),
             'optimizer_state_dict': self.alg.optimizer.state_dict(),
             'iter': self.current_learning_iteration,
             'infos': infos,
+            'p_boot': self.alg.p_boot,
+            'adaboot_metric': 'step_mean',
+            'last_returns': self.alg.last_returns if self.alg.adaboot else None,
             'environment': self.env.training_state(),
             'rng': torch.get_rng_state(),
             'cuda_rng': torch.cuda.get_rng_state(self.device) if torch.device(self.device).type == 'cuda' else None,
@@ -194,6 +207,14 @@ class OnPolicyRunner:
     def load(self, path, load_optimizer=True, *, warm_start=False):
         loaded_dict = torch.load(path, map_location=self.device, weights_only=True)
         self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'])
+        if self.alg.amp is not None:
+            state = loaded_dict.get('amp_state_dict', {})
+            if self.alg.amp.compatible(state):
+                self.alg.amp.load_state_dict(state)
+            elif warm_start:
+                print('Warm start with a fresh AMP discriminator')
+            else:
+                raise ValueError('AMP resume requires matching 60-D discriminator state. Use --warm-start.')
         if load_optimizer:
             self.alg.optimizer.load_state_dict(loaded_dict['optimizer_state_dict'])
             self.alg.learning_rate = self.alg.optimizer.param_groups[0]['lr']
@@ -202,6 +223,12 @@ class OnPolicyRunner:
             raise ValueError('Invalid policy standard deviation')
         self.current_learning_iteration = loaded_dict['iter']
         if not warm_start and 'environment' in loaded_dict:
+            self.alg.p_boot = loaded_dict.get('p_boot', 0.)
+            if (self.alg.adaboot and loaded_dict.get('adaboot_metric') == 'step_mean'
+                    and loaded_dict.get('last_returns') is not None):
+                self.alg.last_returns.copy_(loaded_dict['last_returns'])
+            elif self.alg.adaboot:
+                self.alg.last_returns.fill_(torch.nan)
             self.env.restore_training_state(loaded_dict['environment'])
             torch.set_rng_state(loaded_dict['rng'].cpu())
             if loaded_dict['cuda_rng'] is not None:
@@ -212,7 +239,7 @@ class OnPolicyRunner:
         return loaded_dict['infos']
 
     def get_inference_policy(self, device=None):
-        self.alg.actor_critic.eval() # switch to evaluation mode (dropout for example)
+        self.alg.test_mode()
         if device is not None:
             self.alg.actor_critic.to(device)
         return self.alg.actor_critic.act_inference

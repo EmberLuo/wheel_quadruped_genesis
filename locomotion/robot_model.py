@@ -6,6 +6,14 @@ import mujoco
 from .paths import ROOT
 
 
+WHEEL_RADIUS = .086
+WHEEL_WIDTH = .052
+
+
+def wheel_offset(name):
+    return .0481 if name[1] == 'L' else -.0481
+
+
 def robot_xml(cfg, *, ground=False, terrain=None, stairs=None):
     """Preserve URDF axes, joint limits, inertia and rigid attachments.
 
@@ -18,12 +26,12 @@ def robot_xml(cfg, *, ground=False, terrain=None, stairs=None):
         for visual in link.findall("visual"):
             link.remove(visual)
         if link.get("name") in cfg["foot_link"]:
-            y = 0.0481 if link.get("name")[1] == "L" else -0.0481
+            y = wheel_offset(link.get("name"))
             collision = link.find("collision")
             collision.find("origin").attrib.update(xyz=f"0 {y} 0", rpy="1.57079632679 0 0")
             geometry = collision.find("geometry")
             geometry.clear()
-            ET.SubElement(geometry, "cylinder", radius="0.086", length="0.052")
+            ET.SubElement(geometry, "cylinder", radius=str(WHEEL_RADIUS), length=str(WHEEL_WIDTH))
     urdf.find("joint[@name='floating_base']").set("type", "floating")
     ET.SubElement(ET.SubElement(urdf, "mujoco"), "compiler", fusestatic="true", inertiafromgeom="false")
     spec = mujoco.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
@@ -55,10 +63,18 @@ def robot_xml(cfg, *, ground=False, terrain=None, stairs=None):
             field, scale, dz = terrain
             rx, ry = ((n - 1) * scale / 2 for n in field.shape)
             asset = ET.SubElement(root, "asset")
-            ET.SubElement(asset, "hfield", name="map", nrow=str(field.shape[1]), ncol=str(field.shape[0]),
-                          size=f"{rx} {ry} {255 * dz} 0.1")
+            # Rotate the grid locally so MuJoCo and Genesis split each cell
+            # along the same world-space diagonal. The world origin stays put.
+            ET.SubElement(asset, "hfield", name="map", nrow=str(field.shape[0]), ncol=str(field.shape[1]),
+                          size=f"{ry} {rx} {255 * dz} 0.1")
             ET.SubElement(world, "geom", name="terrain", type="hfield", hfield="map", pos=f"{rx} {ry} 0",
+                          quat="1 0 0 1",
                           friction=world.find("geom[@name='ground']").get("friction"), contype="2", conaffinity="1")
         for geom in base.iter("geom"):
             geom.attrib.update(contype="1", conaffinity="2")
+        # Match Genesis contact softness, including its two-substep safety
+        # floor. Joint limit constraints retain their own solver parameters.
+        timeconst = max(.01, 2 * cfg['control_dt'] / cfg['substeps'])
+        for geom in world.iter('geom'):
+            geom.set('solref', f'{timeconst} 1')
     return ET.tostring(root, encoding="unicode")

@@ -121,12 +121,31 @@ def measure_course(rows, course):
     stable = (bool(stop) and stop[-1]['relative_time'] >= 1.49 and stop[-1]['tilt_deg'] < 10
               and stop[-1]['z'] > .30 and stop[-1]['x'] > course.last_edge + .3
               and np.hypot(stop[-1]['vx'], stop[-1]['vy']) < .1)
-    passed = reached and in_bounds and climbed and not failure and not contacts and stable
-    return dict(passed=bool(passed), reached=reached, in_bounds=in_bounds, stopped=bool(stable),
+    timed_out = not reached and in_bounds and not failure
+    brake_failed = reached and in_bounds and not failure and not stable
+    causes = (('fall', failure), ('out_of_bounds', not in_bounds), ('timeout', timed_out),
+              ('not_climbed', not climbed), ('brake_failed', brake_failed), ('body_contact', contacts))
+    reason = next((name for name, occurred in causes if occurred), 'none')
+    return dict(passed=reason == 'none', reached=reached, in_bounds=in_bounds, stopped=bool(stable),
+                climbed=bool(climbed), timed_out=bool(timed_out), brake_failed=bool(brake_failed),
+                failure_reason=reason, progress_m=float(max(r['x'] for r in rows) - course.start),
                 failure=failure, non_wheel_contact_steps=contacts, steps=len(rows), x=rows[-1]['x'],
                 peak_z=peak, max_tilt_deg=tilt, max_lateral_m=lateral,
                 max_heading_deg=float(np.rad2deg(max(abs(r['heading']) for r in rows))),
                 peak_vx=max(r['vx'] for r in rows), elapsed_s=rows[-1]['t'])
+
+
+def compare_course_backends(genesis_report, mujoco_report):
+    """Absolute differences for diagnostics only. Each engine keeps its own pass criteria."""
+    def gap(key):
+        return abs(genesis_report[key] - mujoco_report[key])
+
+    return dict(passed_match=genesis_report['passed'] == mujoco_report['passed'],
+                failure_reason_match=genesis_report['failure_reason'] == mujoco_report['failure_reason'],
+                x_diff_m=gap('x'), progress_diff_m=gap('progress_m'), peak_z_diff_m=gap('peak_z'),
+                max_tilt_diff_deg=gap('max_tilt_deg'), max_lateral_diff_m=gap('max_lateral_m'),
+                max_heading_diff_deg=gap('max_heading_deg'), elapsed_diff_s=gap('elapsed_s'),
+                contact_steps_diff=gap('non_wheel_contact_steps'))
 
 
 def main():
@@ -244,6 +263,9 @@ def main():
                                result["mujoco"]["segments"][name][key]) for name, _, _, _ in profile)
             passed &= gap[key] < limit
         result["max_segment_mean_gap"] = gap
+    elif args.backend == "both" and course:
+        result["course_backend_gap"] = compare_course_backends(result["genesis"], result["mujoco"])
+        print('course_backend_gap', result['course_backend_gap'])
     result["passed"] = passed
     (out / f"evaluation_{ckpt}.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if args.strict and not passed:

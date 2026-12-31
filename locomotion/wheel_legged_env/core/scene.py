@@ -1,12 +1,27 @@
 """Build a Genesis scene using the same free-base robot as MuJoCo."""
 import io
+import math
+import xml.etree.ElementTree as ET
+
 import genesis as gs
+import numpy as np
 import torch
-from genesis.utils.geom import inv_quat
 
 from ...robot_model import robot_xml
 from ..stairs import RoughGrid
 from ...terrain import eval_origin, read_field
+
+
+def _training_steps(grid, friction):
+    """One static MJCF with a fixed link per column for Genesis broad-phase culling."""
+    model = ET.Element('mujoco', model='training_steps')
+    ET.SubElement(ET.SubElement(model, 'default'), 'geom', type='box', friction=f'{friction} 0.005 0.0001')
+    world = ET.SubElement(model, 'worldbody')
+    columns = [ET.SubElement(world, 'body', name=f'level_{i}') for i in range(len(grid.rises))]
+    for pos, size in grid.boxes():
+        body = columns[int(pos[0] // grid.size)]
+        ET.SubElement(body, 'geom', pos=' '.join(map(str, pos)), size=' '.join(str(s/2) for s in size))
+    return ET.tostring(model, encoding='unicode')
 
 
 class SceneManager:
@@ -16,10 +31,10 @@ class SceneManager:
     def create_scene(self, show_viewer, num_view):
         e = self.env
         x, y, z = e.course.origin() if e.course else (0., 0., 0.)
-        steps = e.env_cfg.get('substeps', 4)
-        split = e.mode and e.env_cfg.get('random_substep_delay')
+        # A contact can start and end inside one policy tick. Expose every
+        # physics step for scoring, including evaluation without action delay.
         e.scene = gs.Scene(
-            sim_options=gs.options.SimOptions(dt=e.dt / steps if split else e.dt, substeps=1 if split else steps),
+            sim_options=gs.options.SimOptions(dt=e.dt / e.env_cfg['substeps'], substeps=1),
             viewer_options=gs.options.ViewerOptions(
                 refresh_rate=int(1 / e.dt), camera_pos=(x + 2., y - 2., z + 1.6), camera_lookat=(x, y, z + .35),
             ),
@@ -43,24 +58,23 @@ class SceneManager:
     def load(self, description, show_viewer):
         e = self.env
         e.scene = gs.Scene.load(io.BytesIO(description), show_viewer=show_viewer)
+        if e.scene.substeps != 1 or not math.isclose(e.scene.dt, e.dt / e.env_cfg['substeps']):
+            raise ValueError('Physics timestep changed. Use --warm-start for a new scene.')
         e.ground, e.robot = e.scene.entities[0], e.scene.entities[-1]
         self.add_terrain(loaded=True)
-        extra = sum(1 for _ in e.grid.boxes()) if e.grid else 0
-        if len(e.scene.entities) != 2 + int(e.terrain_cfg['terrain']) + extra:
-            raise ValueError('Terrain changed. Use --warm-start for a new scene.')
 
     def add_terrain(self, loaded=False):
         e = self.env
         c = e.terrain_cfg
         e.base_init_pos = torch.tensor(e.env_cfg["base_init_pos"]["urdf"], device=e.device)
         e.base_init_quat = torch.tensor(e.env_cfg["base_init_quat"], device=e.device)
-        e.inv_base_init_quat = inv_quat(e.base_init_quat)
         e.horizontal_scale = c["horizontal_scale"]
         e.terrain_height = None
-        e.base_terrain_pos = e.base_init_pos + torch.tensor(c["respawn_points"], device=e.device)
         e.grid = None
         if e.mode and c['terrain'] and c.get('stairs'):
             e.grid = RoughGrid(c['stairs'], e.device)
+        if loaded and len(e.scene.entities) != 2 + int(c['terrain']) + int(e.grid is not None):
+            raise ValueError('Terrain changed. Use --warm-start for a new scene.')
         course = e.course
         if course:
             e.base_init_pos += e.base_init_pos.new_tensor(course.origin())
@@ -76,6 +90,8 @@ class SceneManager:
         elif c["terrain"]:
             dz = c["vertical_scale"]
             field = e.grid.field(e.horizontal_scale, dz) if e.grid else read_field(c, e.mode)
+            if e.mode and not e.grid:
+                e.base_terrain_pos = e.base_init_pos + torch.tensor(c["respawn_points"], device=e.device)
             if not e.mode:
                 e.base_init_pos += e.base_init_pos.new_tensor(eval_origin(c, field))
         else:
@@ -84,9 +100,19 @@ class SceneManager:
             height_field=field, horizontal_scale=e.horizontal_scale, vertical_scale=dz,
         ), material=self._ground_material())
         e.terrain_height = torch.tensor(field, device=e.device) * dz
-        if e.grid and not loaded:
-            for pos, size in e.grid.boxes():
-                e.scene.add_entity(gs.morphs.Box(fixed=True, pos=pos, size=size), material=self._ground_material())
+        if e.grid:
+            material = self._ground_material()
+            steps = _training_steps(e.grid, material.friction)
+            if loaded:
+                # The number of entities stays constant when a seed or a tile
+                # changes. The height queries must match the saved collisions.
+                terrain, boxes = e.terrain.morph, e.scene.entities[2].morph
+                if (not isinstance(terrain, gs.morphs.Terrain) or not isinstance(boxes, gs.morphs.MJCF)
+                        or terrain.horizontal_scale != e.horizontal_scale or terrain.vertical_scale != dz
+                        or not np.array_equal(terrain.height_field, field) or boxes.file != steps):
+                    raise ValueError('Terrain changed. Use --warm-start for a new scene.')
+            else:
+                e.scene.add_entity(gs.morphs.MJCF(file=steps, batch_fixed_verts=False), material=material)
 
     def add_robot(self, robot_morphs):
         e = self.env
